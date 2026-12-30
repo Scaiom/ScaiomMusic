@@ -1,0 +1,36 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+src-tauri/target/
+
+# Binaries & Debug Symbols
+*.exe
+*.msi
+*.dll
+*.pdb
+
+# Reference Screenshots & Local Assets
+references/
+
+# Secrets, Local Credentials & Runtime Caches
+credential.json
+netease_credential.json
+qqmusic_ekey_cache.json
+lyrics_cache/
+amll_offline_ttml/
+wallpapers/
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
