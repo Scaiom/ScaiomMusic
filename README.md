@@ -1,6 +1,6 @@
 <div align="center">
 
-# ScaiomMusic
+# ScaiomMusic 由Gemini构建
 
 **一款基于 Tauri 2 + Rust + React 19 构建的 QQ 音乐 × 网易云音乐双平台流光毛玻璃桌面客户端**
 
