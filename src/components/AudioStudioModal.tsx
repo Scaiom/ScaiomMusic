@@ -14,6 +14,7 @@ import {
   AudioWaveform,
   BookmarkPlus,
   Check,
+  ChevronDown,
   ClipboardPaste,
   CloudRain,
   Copy,
@@ -127,6 +128,7 @@ export interface AudioStudioModalProps {
 
 type StudioTabId = 'eq' | 'ambient' | 'archive';
 type TuningSubviewId = 'concert' | 'eq' | 'space';
+type ArchiveSubviewId = 'archive' | 'poster';
 
 const STUDIO_TAB_ORDER: Record<StudioTabId, number> = {
   eq: 0,
@@ -1891,11 +1893,14 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
   const posterSeedLines = usePlayerStore((s) => s.posterSeedLines);
   const setPosterSeedLines = usePlayerStore((s) => s.setPosterSeedLines);
 
-  // Top-level Tab & Secondary Tuning Workbench Subview (remembers active subview)
+  // Top-level Tab & Secondary Workbench Subviews
   const [activeTab, setActiveTab] = useState<StudioTabId>('eq');
   const [tabDirection, setTabDirection] = useState<1 | -1>(1);
   const [tuningSubview, setTuningSubview] = useState<TuningSubviewId>('concert');
   const [subviewDirection, setSubviewDirection] = useState<1 | -1>(1);
+  const [archiveSubview, setArchiveSubview] =
+    useState<ArchiveSubviewId>('archive');
+  const [posterAdvancedOpen, setPosterAdvancedOpen] = useState(false);
 
   const [fmLaunching, setFmLaunching] = useState(false);
   const [nowTs, setNowTs] = useState(() => Date.now());
@@ -2166,10 +2171,19 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
   useEffect(() => {
     const onOpenStudio = (evt: Event) => {
       const detail = (
-        evt as CustomEvent<{ tab?: StudioTabId; posterSeedLines?: string[] }>
+        evt as CustomEvent<{
+          tab?: StudioTabId;
+          subview?: ArchiveSubviewId;
+          posterSeedLines?: string[];
+        }>
       ).detail;
       if (detail?.tab && detail.tab in STUDIO_TAB_ORDER) {
         setActiveTab(detail.tab);
+      }
+      if (detail?.subview === 'archive' || detail?.subview === 'poster') {
+        setArchiveSubview(detail.subview);
+      } else if (detail?.posterSeedLines && detail.posterSeedLines.length > 0) {
+        setArchiveSubview('poster');
       }
     };
     window.addEventListener('scaiom:open-audio-studio', onOpenStudio);
@@ -2309,7 +2323,16 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
     onClose();
     const store = usePlayerStore.getState();
     store.setLyricsOpen(false);
+    if (typeof window !== 'undefined') {
+      (window as unknown as { __scaiomPendingSettingsSection?: string })
+        .__scaiomPendingSettingsSection = 'sync';
+    }
     store.setActivePage('settings');
+    window.dispatchEvent(
+      new CustomEvent('scaiom:settings-section', {
+        detail: { section: 'sync', focusElementId: 'cloud-sync-settings-card' },
+      })
+    );
     const scrollToCard = () => {
       const el = document.getElementById('cloud-sync-settings-card');
       if (!el) return false;
@@ -2471,6 +2494,7 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
     const sig = cleaned.join('\n');
     consumedSeedSignatureRef.current = sig;
     setActiveTab('archive');
+    setArchiveSubview('poster');
 
     const normalize = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
     const matchedIndices: number[] = [];
@@ -2557,9 +2581,16 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
     setSelectedLyricIndices(picked);
   }, [open, currentSong?.mid, currentSong?.id, selectableLyrics, posterSeedLines]);
 
-  // Auto-scroll lyric picker list to currently playing line on Archive/Poster Tab open
+  // Auto-scroll lyric picker list to currently playing line on Poster subview open
   useEffect(() => {
-    if (!open || activeTab !== 'archive' || posterManualMode) return;
+    if (
+      !open ||
+      activeTab !== 'archive' ||
+      archiveSubview !== 'poster' ||
+      posterManualMode
+    ) {
+      return;
+    }
     const targetIdx =
       selectedLyricIndices[0] ?? activePlayingLyricIdx ?? null;
     if (targetIdx === null) return;
@@ -2856,7 +2887,7 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
 
   // Render full-resolution offscreen HD Poster canvas, then stepped-antialias downsample to preview canvas
   useEffect(() => {
-    if (!open || activeTab !== 'archive') return;
+    if (!open || activeTab !== 'archive' || archiveSubview !== 'poster') return;
     const previewCanvas = posterCanvasNode ?? posterCanvasRef.current;
     if (!previewCanvas) return;
     const fallbackAccent = currentSong?.accentColor || accentPalette[1];
@@ -2896,11 +2927,12 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
       accentPaletteHex: accentPalette,
     });
 
-    const targetCssWidth = posterAspect === '9:16' ? 168 : 206;
+    const targetCssWidth = posterAspect === '9:16' ? 204 : 268;
     drawSteppedDownsampledPreview(hdCanvas, previewCanvas, targetCssWidth);
   }, [
     open,
     activeTab,
+    archiveSubview,
     posterCanvasNode,
     posterStyle,
     posterAspect,
@@ -5798,613 +5830,675 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
                       )}
 
                       {/* =================================================== */}
-                      {/* TAB 3 · 听歌档案 & 高清自适应歌词海报工坊              */}
+                      {/* TAB 3 · 听歌档案 / 歌词海报（清爽二级全宽工作台）       */}
                       {/* =================================================== */}
                       {activeTab === 'archive' && (
-                        <div className="grid flex-1 grid-cols-1 gap-4 lg:grid-cols-[0.88fr_1.22fr]">
-                          <ListeningArchivePanel
-                            onPlaySong={handlePlayStatSong}
-                            onOpenArtist={(artist) => {
-                              openArtist(artist);
-                              onClose();
-                            }}
-                            onOpenAnnualReport={() =>
-                              setAnnualReportOpen(true)
-                            }
-                            onOpenCloudSyncSettings={
-                              handleOpenCloudSyncSettings
-                            }
-                            cloudSyncBadge={cloudSyncBadge}
-                          />
+                        <div className="flex flex-1 flex-col gap-3.5">
+                          {/* Secondary Subview Switcher Bar (matches Tab 1 visual rhythm) */}
+                          <div className="flex flex-wrap items-center justify-between gap-2.5">
+                            <SettingsSegmented<ArchiveSubviewId>
+                              options={[
+                                {
+                                  id: 'archive',
+                                  label: '听歌档案',
+                                  leading: (
+                                    <Activity className="h-3.5 w-3.5 opacity-85" />
+                                  ),
+                                },
+                                {
+                                  id: 'poster',
+                                  label: '歌词海报',
+                                  leading: (
+                                    <ImageIcon className="h-3.5 w-3.5 opacity-85" />
+                                  ),
+                                },
+                              ]}
+                              value={archiveSubview}
+                              onChange={setArchiveSubview}
+                              layoutId="scaiom-studio-archive-subview"
+                              ariaLabel="切换听歌档案或歌词海报"
+                              size="sm"
+                              buttonClassName="px-3.5 py-1.5 text-[12px]"
+                            />
 
-                          {/* HD Lyric Poster Studio */}
-                          <section
-                            className="flex flex-col gap-3 rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-4"
-                            style={{ boxShadow: 'var(--glass-highlight)' }}
-                          >
-                            {/* Header: Title + Resolution + Platform Chip + Aspect Ratio */}
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex items-center gap-2">
-                                <ImageIcon className="h-4 w-4 text-[var(--accent)]" />
-                                <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                                  歌词海报
-                                </h3>
-                                <span className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2 py-0.5 font-mono text-[10px] tabular-nums text-[var(--text-tertiary)]">
-                                  {posterDims.label}
-                                </span>
-                                {resolvedPosterPlatformBadge.visible ? (
-                                  <span className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-                                    <span className="inline-flex items-center gap-0.5">
-                                      {resolvedPosterPlatformBadge.dots.map(
-                                        (dotColor, idx) => (
-                                          <span
-                                            key={`${dotColor}-${idx}`}
-                                            className="h-1.5 w-1.5 rounded-full"
-                                            style={{ backgroundColor: dotColor }}
-                                          />
-                                        )
-                                      )}
-                                    </span>
-                                    <span>
-                                      {resolvedPosterPlatformBadge.shortLabel}
-                                    </span>
-                                  </span>
-                                ) : (
-                                  <span className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2 py-0.5 text-[10px] text-[var(--text-tertiary)]">
-                                    纯享无署名
-                                  </span>
-                                )}
-                              </div>
+                            <span className="text-[11.5px] text-[var(--text-tertiary)]">
+                              {archiveSubview === 'archive'
+                                ? '记录每日听歌足迹、常听曲目与年度报告'
+                                : `输出分辨率 ${posterDims.label} · 勾选 1–${MAX_POSTER_LYRIC_LINES} 句歌词即可生成`}
+                            </span>
+                          </div>
 
-                              <SettingsSegmented
-                                options={posterAspectOptions}
-                                value={posterAspect}
-                                onChange={setPosterAspect}
-                                layoutId="scaiom-studio-poster-aspect"
-                                ariaLabel="海报画幅比例"
-                                size="sm"
-                                buttonClassName="font-mono tabular-nums px-2"
-                              />
-                            </div>
-
-                            {/* 6 Curated Poster Style Switcher */}
-                            <div
-                              role="radiogroup"
-                              aria-label="海报视觉样式"
-                              className="grid grid-cols-3 gap-1.5 sm:grid-cols-6"
-                            >
-                              {POSTER_STYLES.map((st) => {
-                                const active = posterStyle === st.id;
-                                return (
-                                  <button
-                                    key={st.id}
-                                    type="button"
-                                    role="radio"
-                                    aria-checked={active}
-                                    title={`${st.label}：${st.desc}`}
-                                    onClick={() => setPosterStyle(st.id)}
-                                    className={`btn-press flex items-center justify-center gap-1.5 rounded-full border px-2 py-1.5 text-[11px] font-medium transition-colors ${
-                                      active
-                                        ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                                        : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]'
+                          <AnimatePresence mode="wait" initial={false}>
+                            {archiveSubview === 'archive' ? (
+                              <motion.div
+                                key="studio-subview-archive"
+                                initial={
+                                  prefersReducedMotion
+                                    ? { opacity: 0 }
+                                    : { opacity: 0, y: 6 }
+                                }
+                                animate={{ opacity: 1, y: 0 }}
+                                exit={
+                                  prefersReducedMotion
+                                    ? { opacity: 0 }
+                                    : { opacity: 0, y: -6 }
+                                }
+                                transition={{
+                                  duration: prefersReducedMotion ? 0.08 : 0.18,
+                                  ease: EASE_OUT_CUBIC,
+                                }}
+                                className="flex flex-1 flex-col"
+                              >
+                                <ListeningArchivePanel
+                                  onPlaySong={handlePlayStatSong}
+                                  onOpenArtist={(artist) => {
+                                    openArtist(artist);
+                                    onClose();
+                                  }}
+                                  onOpenAnnualReport={() =>
+                                    setAnnualReportOpen(true)
+                                  }
+                                  onOpenCloudSyncSettings={
+                                    handleOpenCloudSyncSettings
+                                  }
+                                  cloudSyncBadge={cloudSyncBadge}
+                                />
+                              </motion.div>
+                            ) : (
+                              <motion.section
+                                key="studio-subview-poster"
+                                initial={
+                                  prefersReducedMotion
+                                    ? { opacity: 0 }
+                                    : { opacity: 0, y: 6 }
+                                }
+                                animate={{ opacity: 1, y: 0 }}
+                                exit={
+                                  prefersReducedMotion
+                                    ? { opacity: 0 }
+                                    : { opacity: 0, y: -6 }
+                                }
+                                transition={{
+                                  duration: prefersReducedMotion ? 0.08 : 0.18,
+                                  ease: EASE_OUT_CUBIC,
+                                }}
+                                className="grid flex-1 grid-cols-1 gap-5 rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-5 lg:grid-cols-[310px_minmax(0,1fr)]"
+                                style={{ boxShadow: 'var(--glass-highlight)' }}
+                              >
+                                {/* Left Column: Spacious Live Poster Preview + Primary Actions */}
+                                <div className="flex flex-col items-center justify-center gap-4 rounded-[18px] border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] p-4">
+                                  <div
+                                    style={{ boxShadow: 'var(--glass-shadow-sm)' }}
+                                    className={`relative overflow-hidden rounded-[16px] border border-[var(--glass-border-strong)] ${
+                                      posterAspect === '9:16'
+                                        ? 'w-[204px]'
+                                        : 'w-full max-w-[268px]'
                                     }`}
                                   >
-                                    <span
-                                      aria-hidden="true"
-                                      className="h-2.5 w-2.5 shrink-0 rounded-full border border-white/25"
-                                      style={{
-                                        background: `linear-gradient(135deg, ${st.swatch[0]} 50%, ${st.swatch[1]} 50%)`,
-                                      }}
+                                    <canvas
+                                      ref={handlePosterCanvasRef}
+                                      aria-label="高清歌词海报实时预览"
+                                      className={`block ${activeAspectMeta.aspectClass} w-full object-cover`}
                                     />
-                                    <span className="truncate">
-                                      {st.shortLabel}
-                                    </span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-
-                            <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 sm:grid-cols-[206px_1fr]">
-                              {/* Left Column: Live Preview + Export Actions + Typography Controls */}
-                              <div className="flex flex-col items-center gap-2.5">
-                                <div
-                                  style={{ boxShadow: 'var(--glass-shadow-sm)' }}
-                                  className={`relative overflow-hidden rounded-[14px] border border-[var(--glass-border-strong)] ${
-                                    posterAspect === '9:16'
-                                      ? 'w-[168px]'
-                                      : 'w-full max-w-[206px]'
-                                  }`}
-                                >
-                                  <canvas
-                                    ref={handlePosterCanvasRef}
-                                    aria-label="高清歌词海报实时预览"
-                                    className={`block ${activeAspectMeta.aspectClass} w-full object-cover`}
-                                  />
-                                  {posterLoadingCover && (
-                                    <div className="absolute inset-0 flex items-center justify-center bg-black/35 backdrop-blur-sm">
-                                      <Disc3 className="h-6 w-6 animate-spin text-white/90" />
-                                    </div>
-                                  )}
-
-                                  {/* Zero-CLS floating status toast */}
-                                  <AnimatePresence>
-                                    {posterToast && (
-                                      <motion.div
-                                        key={posterToast.text}
-                                        role="status"
-                                        initial={
-                                          prefersReducedMotion
-                                            ? { opacity: 0 }
-                                            : { opacity: 0, y: 6, scale: 0.96 }
-                                        }
-                                        animate={{ opacity: 1, y: 0, scale: 1 }}
-                                        exit={
-                                          prefersReducedMotion
-                                            ? { opacity: 0 }
-                                            : { opacity: 0, y: 4, scale: 0.97 }
-                                        }
-                                        transition={{
-                                          duration: 0.16,
-                                          ease: EASE_OUT_CUBIC,
-                                        }}
-                                        className="pointer-events-none absolute inset-x-2.5 bottom-2.5 z-20 flex justify-center"
-                                      >
-                                        <span
-                                          className={`max-w-full rounded-full border px-2.5 py-1 text-center text-[10px] font-medium backdrop-blur-xl shadow-lg ${
-                                            posterToast.kind === 'ok'
-                                              ? 'border-[var(--tone-ok-border)] bg-[var(--glass-popover-bg)] text-[var(--tone-ok-fg)]'
-                                              : 'border-[var(--tone-err-border)] bg-[var(--glass-popover-bg)] text-[var(--tone-err-fg)]'
-                                          }`}
-                                        >
-                                          {posterToast.text}
-                                        </span>
-                                      </motion.div>
+                                    {posterLoadingCover && (
+                                      <div className="absolute inset-0 flex items-center justify-center bg-black/35 backdrop-blur-sm">
+                                        <Disc3 className="h-6 w-6 animate-spin text-white/90" />
+                                      </div>
                                     )}
-                                  </AnimatePresence>
-                                </div>
 
-                                <div className="grid w-full max-w-[206px] grid-cols-2 gap-2">
-                                  <button
-                                    type="button"
-                                    disabled={posterBusy !== null}
-                                    onClick={() => void handleCopyPoster()}
-                                    className="btn-press inline-flex items-center justify-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)] hover:opacity-90 disabled:opacity-50"
-                                  >
-                                    <AnimatePresence mode="wait" initial={false}>
-                                      {posterBusy === 'copy' ? (
-                                        <motion.span
-                                          key="copy-busy"
-                                          initial={{ opacity: 0 }}
-                                          animate={{ opacity: 1 }}
-                                          exit={{ opacity: 0 }}
-                                          transition={{ duration: 0.12 }}
-                                          className="inline-flex items-center gap-1.5"
-                                        >
-                                          <Disc3 className="h-3.5 w-3.5 animate-spin" />
-                                          <span>复制中</span>
-                                        </motion.span>
-                                      ) : posterSuccess === 'copy' ? (
-                                        <motion.span
-                                          key="copy-ok"
+                                    <AnimatePresence>
+                                      {posterToast && (
+                                        <motion.div
+                                          key={posterToast.text}
+                                          role="status"
                                           initial={
                                             prefersReducedMotion
                                               ? { opacity: 0 }
-                                              : {
-                                                  opacity: 0,
-                                                  filter: 'blur(2px)',
-                                                }
+                                              : { opacity: 0, y: 6, scale: 0.96 }
                                           }
-                                          animate={{
-                                            opacity: 1,
-                                            filter: 'blur(0px)',
+                                          animate={{ opacity: 1, y: 0, scale: 1 }}
+                                          exit={
+                                            prefersReducedMotion
+                                              ? { opacity: 0 }
+                                              : { opacity: 0, y: 4, scale: 0.97 }
+                                          }
+                                          transition={{
+                                            duration: 0.16,
+                                            ease: EASE_OUT_CUBIC,
                                           }}
-                                          exit={{ opacity: 0 }}
-                                          transition={{ duration: 0.16 }}
+                                          className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex justify-center"
+                                        >
+                                          <span
+                                            className={`max-w-full rounded-full border px-3 py-1 text-center text-[10.5px] font-medium backdrop-blur-xl shadow-lg ${
+                                              posterToast.kind === 'ok'
+                                                ? 'border-[var(--tone-ok-border)] bg-[var(--glass-popover-bg)] text-[var(--tone-ok-fg)]'
+                                                : 'border-[var(--tone-err-border)] bg-[var(--glass-popover-bg)] text-[var(--tone-err-fg)]'
+                                            }`}
+                                          >
+                                            {posterToast.text}
+                                          </span>
+                                        </motion.div>
+                                      )}
+                                    </AnimatePresence>
+                                  </div>
+
+                                  <div className="grid w-full max-w-[268px] grid-cols-2 gap-2.5">
+                                    <button
+                                      type="button"
+                                      disabled={posterBusy !== null}
+                                      onClick={() => void handleCopyPoster()}
+                                      className="btn-press inline-flex items-center justify-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-[12px] font-semibold text-[var(--text-primary)] hover:opacity-90 disabled:opacity-50"
+                                    >
+                                      {posterBusy === 'copy' ? (
+                                        <>
+                                          <Disc3 className="h-3.5 w-3.5 animate-spin" />
+                                          <span>复制中</span>
+                                        </>
+                                      ) : posterSuccess === 'copy' ? (
+                                        <span
                                           className={`inline-flex items-center gap-1.5 ${SETTINGS_TONE.ok.fg}`}
                                         >
                                           <Check className="h-3.5 w-3.5" />
                                           <span>已复制</span>
-                                        </motion.span>
+                                        </span>
                                       ) : (
-                                        <motion.span
-                                          key="copy-idle"
-                                          initial={{ opacity: 0 }}
-                                          animate={{ opacity: 1 }}
-                                          exit={{ opacity: 0 }}
-                                          transition={{ duration: 0.14 }}
-                                          className="inline-flex items-center gap-1.5"
-                                        >
+                                        <>
                                           <Copy className="h-3.5 w-3.5 text-[var(--accent)]" />
                                           <span>复制海报</span>
-                                        </motion.span>
+                                        </>
                                       )}
-                                    </AnimatePresence>
-                                  </button>
+                                    </button>
 
-                                  <button
-                                    type="button"
-                                    disabled={posterBusy !== null}
-                                    onClick={() => void handleExportPoster()}
-                                    className="btn-press inline-flex items-center justify-center gap-1.5 rounded-full border border-[var(--glass-border-strong)] bg-[var(--glass-bg-active)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--glass-bg-hover)] disabled:opacity-50"
-                                  >
-                                    <AnimatePresence mode="wait" initial={false}>
+                                    <button
+                                      type="button"
+                                      disabled={posterBusy !== null}
+                                      onClick={() => void handleExportPoster()}
+                                      className="btn-press inline-flex items-center justify-center gap-1.5 rounded-full border border-[var(--glass-border-strong)] bg-[var(--glass-bg-active)] px-3 py-2 text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[var(--glass-bg-hover)] disabled:opacity-50"
+                                    >
                                       {posterBusy === 'export' ? (
-                                        <motion.span
-                                          key="exp-busy"
-                                          initial={{ opacity: 0 }}
-                                          animate={{ opacity: 1 }}
-                                          exit={{ opacity: 0 }}
-                                          transition={{ duration: 0.12 }}
-                                          className="inline-flex items-center gap-1.5"
-                                        >
+                                        <>
                                           <Disc3 className="h-3.5 w-3.5 animate-spin" />
                                           <span>导出中</span>
-                                        </motion.span>
+                                        </>
                                       ) : posterSuccess === 'export' ? (
-                                        <motion.span
-                                          key="exp-ok"
-                                          initial={
-                                            prefersReducedMotion
-                                              ? { opacity: 0 }
-                                              : {
-                                                  opacity: 0,
-                                                  filter: 'blur(2px)',
-                                                }
-                                          }
-                                          animate={{
-                                            opacity: 1,
-                                            filter: 'blur(0px)',
-                                          }}
-                                          exit={{ opacity: 0 }}
-                                          transition={{ duration: 0.16 }}
+                                        <span
                                           className={`inline-flex items-center gap-1.5 ${SETTINGS_TONE.ok.fg}`}
                                         >
                                           <Check className="h-3.5 w-3.5" />
                                           <span>已保存</span>
-                                        </motion.span>
+                                        </span>
                                       ) : (
-                                        <motion.span
-                                          key="exp-idle"
-                                          initial={{ opacity: 0 }}
-                                          animate={{ opacity: 1 }}
-                                          exit={{ opacity: 0 }}
-                                          transition={{ duration: 0.14 }}
-                                          className="inline-flex items-center gap-1.5"
-                                        >
+                                        <>
                                           <Download className="h-3.5 w-3.5" />
                                           <span>导出 PNG</span>
-                                        </motion.span>
+                                        </>
                                       )}
-                                    </AnimatePresence>
-                                  </button>
-                                </div>
-
-                                {/* Compact Typography & Element Controls */}
-                                <div
-                                  className="w-full max-w-[206px] space-y-2 rounded-[14px] border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] p-2.5"
-                                  style={{ boxShadow: CONTROL_WELL_SHADOW }}
-                                >
-                                  <div className="flex items-center justify-between gap-1.5">
-                                    <span className="shrink-0 text-[10.5px] font-medium text-[var(--text-tertiary)]">
-                                      字号
-                                    </span>
-                                    <SettingsSegmented
-                                      options={posterFontScaleOptions}
-                                      value={posterFontScale}
-                                      onChange={setPosterFontScale}
-                                      layoutId="scaiom-studio-poster-scale"
-                                      ariaLabel="海报字号缩放"
-                                      size="sm"
-                                      buttonClassName="px-1.5 py-0.5 text-[10px]"
-                                    />
-                                  </div>
-
-                                  <div className="flex items-center justify-between gap-1.5">
-                                    <span className="shrink-0 text-[10.5px] font-medium text-[var(--text-tertiary)]">
-                                      对齐
-                                    </span>
-                                    <SettingsSegmented
-                                      options={posterAlignOptions}
-                                      value={posterTextAlign}
-                                      onChange={setPosterTextAlign}
-                                      layoutId="scaiom-studio-poster-align"
-                                      ariaLabel="海报歌词对齐方式"
-                                      size="sm"
-                                      buttonClassName="px-1.5 py-0.5 text-[10px]"
-                                    />
-                                  </div>
-
-                                  <div className="flex items-center justify-between gap-1.5 pt-0.5">
-                                    <span className="shrink-0 text-[10.5px] font-medium text-[var(--text-tertiary)]">
-                                      元素
-                                    </span>
-                                    <div className="flex items-center gap-1">
-                                      <button
-                                        type="button"
-                                        aria-pressed={posterShowDate}
-                                        onClick={() =>
-                                          setPosterShowDate((v) => !v)
-                                        }
-                                        className={`btn-press rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                                          posterShowDate
-                                            ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                                            : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]'
-                                        }`}
-                                      >
-                                        日期
-                                      </button>
-                                      <button
-                                        type="button"
-                                        aria-pressed={posterShowAlbum}
-                                        onClick={() =>
-                                          setPosterShowAlbum((v) => !v)
-                                        }
-                                        className={`btn-press rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                                          posterShowAlbum
-                                            ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                                            : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]'
-                                        }`}
-                                      >
-                                        专辑名
-                                      </button>
-                                    </div>
-                                  </div>
-                                </div>
-                              </div>
-
-                              {/* Right Column: Font + Platform Attribution + Lyric Picker */}
-                              <div className="flex min-h-0 flex-col gap-2.5">
-                                {/* Font Family Selector */}
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="shrink-0 text-[10.5px] font-medium text-[var(--text-tertiary)]">
-                                    字体
-                                  </span>
-                                  <div className="flex flex-1 flex-wrap items-center gap-1">
-                                    {POSTER_FONTS.map((f) => {
-                                      const active = posterFont === f.id;
-                                      return (
-                                        <button
-                                          key={f.id}
-                                          type="button"
-                                          onClick={() => setPosterFont(f.id)}
-                                          style={{ fontFamily: f.family }}
-                                          className={`btn-press rounded-full border px-2.5 py-0.5 text-[10.5px] font-medium ${
-                                            active
-                                              ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                                              : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                                          }`}
-                                        >
-                                          {f.shortLabel}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-
-                                {/* Platform Attribution Selector */}
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="shrink-0 text-[10.5px] font-medium text-[var(--text-tertiary)]">
-                                    署名
-                                  </span>
-                                  <div className="flex flex-1 flex-wrap items-center gap-1">
-                                    {POSTER_PLATFORM_MODES.map((pm) => {
-                                      const active =
-                                        posterPlatformMode === pm.id;
-                                      return (
-                                        <button
-                                          key={pm.id}
-                                          type="button"
-                                          title={pm.desc}
-                                          onClick={() =>
-                                            setPosterPlatformMode(pm.id)
-                                          }
-                                          className={`btn-press inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10.5px] font-medium ${
-                                            active
-                                              ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                                              : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                                          }`}
-                                        >
-                                          {pm.dots.length > 0 && (
-                                            <span className="inline-flex items-center gap-0.5">
-                                              {pm.dots.map((dotColor, idx) => (
-                                                <span
-                                                  key={`${pm.id}-${idx}`}
-                                                  className="h-1.5 w-1.5 rounded-full"
-                                                  style={{
-                                                    backgroundColor: dotColor,
-                                                  }}
-                                                />
-                                              ))}
-                                            </span>
-                                          )}
-                                          <span>{pm.shortLabel}</span>
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-
-                                <div className="h-px bg-[var(--glass-border)]" />
-
-                                {/* Song Meta & Quick Lyric Controls */}
-                                <div className="flex items-center justify-between gap-2">
-                                  <div className="min-w-0">
-                                    <p className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
-                                      {currentSong?.title || '未播放歌曲'}
-                                    </p>
-                                    <p className="truncate text-[10.5px] text-[var(--text-tertiary)]">
-                                      {currentSong?.artistText || '自定义文字'}
-                                    </p>
-                                  </div>
-
-                                  <div className="flex shrink-0 items-center gap-1">
-                                    {selectableLyrics.length > 0 && (
-                                      <button
-                                        type="button"
-                                        title="滚动并选中当前正在播放的歌词"
-                                        onClick={handleLocatePlayingLyric}
-                                        className="btn-press inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2.5 py-1 text-[10px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-ink)]"
-                                      >
-                                        <Radio className="h-3 w-3" />
-                                        <span>定位在播</span>
-                                      </button>
-                                    )}
-
-                                    <button
-                                      type="button"
-                                      title="清空已选歌词重新选择"
-                                      onClick={handleClearPosterSelection}
-                                      className="btn-press inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2.5 py-1 text-[10px] font-medium text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]"
-                                    >
-                                      <RotateCcw className="h-3 w-3" />
-                                      <span>清空</span>
                                     </button>
-
-                                    {selectableLyrics.length > 0 && (
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setPosterManualMode((v) => !v)
-                                        }
-                                        className={`btn-press inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[10px] font-medium ${
-                                          posterManualMode
-                                            ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                                            : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                                        }`}
-                                      >
-                                        {posterManualMode ? (
-                                          <>
-                                            <ListMusic className="h-3 w-3" />
-                                            <span>选歌词</span>
-                                          </>
-                                        ) : (
-                                          <>
-                                            <Edit3 className="h-3 w-3" />
-                                            <span>手写</span>
-                                          </>
-                                        )}
-                                      </button>
-                                    )}
                                   </div>
                                 </div>
 
-                                {!posterManualMode &&
-                                selectableLyrics.length > 0 ? (
-                                  <>
-                                    <div className="flex items-center justify-between text-[10.5px] text-[var(--text-tertiary)]">
-                                      <span>
-                                        选择歌词（
-                                        <strong className="font-mono tabular-nums text-[var(--accent)]">
-                                          {selectedLyricIndices.length}/
-                                          {MAX_POSTER_LYRIC_LINES}
-                                        </strong>
-                                        ）
+                                {/* Right Column: Clean 3-Step Poster Controls */}
+                                <div className="flex min-h-0 flex-col gap-4">
+                                  {/* Step 1: Style & Aspect Ratio */}
+                                  <div className="space-y-2.5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                                        1. 风格与画幅
                                       </span>
-                                      {currentLyrics?.hasTrans && (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            setPosterShowTrans((v) => !v)
-                                          }
-                                          className={`btn-press rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                                            posterShowTrans
-                                              ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                                              : 'bg-[var(--glass-bg-inset)] text-[var(--text-tertiary)]'
-                                          }`}
-                                        >
-                                          {posterShowTrans ? '含译文' : '仅原文'}
-                                        </button>
-                                      )}
+                                      <SettingsSegmented
+                                        options={posterAspectOptions}
+                                        value={posterAspect}
+                                        onChange={setPosterAspect}
+                                        layoutId="scaiom-studio-poster-aspect"
+                                        ariaLabel="海报画幅比例"
+                                        size="sm"
+                                        buttonClassName="font-mono tabular-nums px-2.5"
+                                      />
                                     </div>
 
                                     <div
-                                      ref={lyricListRef}
-                                      onScroll={syncLyricListFade}
-                                      style={buildVerticalScrollMask(
-                                        lyricListFade.top,
-                                        lyricListFade.bottom
-                                      )}
-                                      className="max-h-[300px] flex-1 space-y-1 overflow-y-auto pr-1"
+                                      role="radiogroup"
+                                      aria-label="海报视觉样式"
+                                      className="grid grid-cols-3 gap-2 sm:grid-cols-6"
                                     >
-                                      {selectableLyrics.map(({ idx, line }) => {
-                                        const checked =
-                                          selectedLyricIndices.includes(idx);
-                                        const isNowLine =
-                                          idx === activePlayingLyricIdx;
+                                      {POSTER_STYLES.map((st) => {
+                                        const active = posterStyle === st.id;
                                         return (
                                           <button
-                                            key={`${idx}-${line.startMs}`}
+                                            key={st.id}
                                             type="button"
-                                            data-poster-lyric-idx={idx}
-                                            onClick={() => toggleLyricLine(idx)}
-                                            className={`btn-press btn-press-card flex w-full items-start gap-2 rounded-[12px] border px-2.5 py-1.5 text-left ${
-                                              checked
-                                                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
-                                                : 'border-transparent bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
+                                            role="radio"
+                                            aria-checked={active}
+                                            title={`${st.label}：${st.desc}`}
+                                            onClick={() => setPosterStyle(st.id)}
+                                            className={`btn-press flex items-center justify-center gap-1.5 rounded-xl border px-2.5 py-2 text-[11.5px] font-medium transition-colors ${
+                                              active
+                                                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                                : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]'
                                             }`}
                                           >
                                             <span
-                                              className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-md border ${
-                                                checked
-                                                  ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
-                                                  : 'border-[var(--glass-border-strong)] bg-transparent'
-                                              }`}
-                                            >
-                                              {checked && (
-                                                <Check
-                                                  className="h-2.5 w-2.5"
-                                                  strokeWidth={3}
-                                                />
-                                              )}
+                                              aria-hidden="true"
+                                              className="h-2.5 w-2.5 shrink-0 rounded-full border border-white/25"
+                                              style={{
+                                                background: `linear-gradient(135deg, ${st.swatch[0]} 50%, ${st.swatch[1]} 50%)`,
+                                              }}
+                                            />
+                                            <span className="truncate">
+                                              {st.shortLabel}
                                             </span>
-                                            <div className="min-w-0 flex-1">
-                                              <div className="flex items-start justify-between gap-1.5">
-                                                <p className="text-[11.5px] leading-snug">
-                                                  {line.text}
-                                                </p>
-                                                {isNowLine && (
-                                                  <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-[1px] text-[9px] font-semibold text-[var(--accent-ink)]">
-                                                    在播
-                                                  </span>
-                                                )}
-                                              </div>
-                                              {posterShowTrans &&
-                                                line.trans && (
-                                                  <p className="mt-0.5 text-[10px] leading-snug text-[var(--text-tertiary)]">
-                                                    {line.trans}
-                                                  </p>
-                                                )}
-                                            </div>
                                           </button>
                                         );
                                       })}
                                     </div>
-                                  </>
-                                ) : (
-                                  <div className="flex flex-1 flex-col gap-1.5">
-                                    <p className="text-[10.5px] text-[var(--text-tertiary)]">
-                                      输入 1–{MAX_POSTER_LYRIC_LINES}{' '}
-                                      行文字（每行一句，自动适配字号防截断）
-                                    </p>
-                                    <textarea
-                                      value={posterManualText}
-                                      onChange={(e) =>
-                                        setPosterManualText(e.target.value)
-                                      }
-                                      rows={6}
-                                      placeholder={`输入海报歌词或文字（最多 ${MAX_POSTER_LYRIC_LINES} 行）...`}
-                                      style={{ boxShadow: CONTROL_WELL_SHADOW }}
-                                      className="min-h-[160px] flex-1 resize-none rounded-[14px] border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] p-3 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-border)]"
-                                    />
-                                    <p className="text-[10px] tabular-nums text-[var(--text-tertiary)]">
-                                      当前有效行数：{posterLines.length} /{' '}
-                                      {MAX_POSTER_LYRIC_LINES} 行
-                                    </p>
                                   </div>
-                                )}
-                              </div>
-                            </div>
-                          </section>
+
+                                  {/* Step 2: Pick Lyrics */}
+                                  <div className="flex min-h-0 flex-1 flex-col gap-2">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <span className="text-[12.5px] font-semibold text-[var(--text-primary)] shrink-0">
+                                          2. 挑选歌词
+                                        </span>
+                                        <span className="truncate text-[11.5px] text-[var(--text-tertiary)]">
+                                          {currentSong?.title
+                                            ? `${currentSong.title} · 已选 ${selectedLyricIndices.length}/${MAX_POSTER_LYRIC_LINES} 句`
+                                            : '自定义文字'}
+                                        </span>
+                                      </div>
+
+                                      <div className="flex shrink-0 items-center gap-1.5">
+                                        {currentLyrics?.hasTrans &&
+                                          !posterManualMode && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setPosterShowTrans((v) => !v)
+                                              }
+                                              className={`btn-press rounded-full border px-2.5 py-1 text-[10.5px] font-medium ${
+                                                posterShowTrans
+                                                  ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                                  : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-tertiary)]'
+                                              }`}
+                                            >
+                                              {posterShowTrans
+                                                ? '含译文'
+                                                : '仅原文'}
+                                            </button>
+                                          )}
+
+                                        {selectableLyrics.length > 0 &&
+                                          !posterManualMode && (
+                                            <button
+                                              type="button"
+                                              title="滚动并选中当前正在播放的歌词"
+                                              onClick={handleLocatePlayingLyric}
+                                              className="btn-press inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-ink)]"
+                                            >
+                                              <Radio className="h-3 w-3" />
+                                              <span>定位在播</span>
+                                            </button>
+                                          )}
+
+                                        {selectableLyrics.length > 0 && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setPosterManualMode((v) => !v)
+                                            }
+                                            className={`btn-press inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[10.5px] font-medium ${
+                                              posterManualMode
+                                                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                                : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                            }`}
+                                          >
+                                            {posterManualMode ? (
+                                              <>
+                                                <ListMusic className="h-3 w-3" />
+                                                <span>选歌词</span>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <Edit3 className="h-3 w-3" />
+                                                <span>手写</span>
+                                              </>
+                                            )}
+                                          </button>
+                                        )}
+
+                                        <button
+                                          type="button"
+                                          title="清空已选歌词"
+                                          onClick={handleClearPosterSelection}
+                                          className="btn-press inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]"
+                                        >
+                                          <RotateCcw className="h-3 w-3" />
+                                          <span>清空</span>
+                                        </button>
+                                      </div>
+                                    </div>
+
+                                    {!posterManualMode &&
+                                    selectableLyrics.length > 0 ? (
+                                      <div
+                                        ref={lyricListRef}
+                                        onScroll={syncLyricListFade}
+                                        style={buildVerticalScrollMask(
+                                          lyricListFade.top,
+                                          lyricListFade.bottom
+                                        )}
+                                        className="max-h-[268px] flex-1 space-y-1.5 overflow-y-auto pr-1"
+                                      >
+                                        {selectableLyrics.map(
+                                          ({ idx, line }) => {
+                                            const checked =
+                                              selectedLyricIndices.includes(
+                                                idx
+                                              );
+                                            const isNowLine =
+                                              idx === activePlayingLyricIdx;
+                                            return (
+                                              <button
+                                                key={`${idx}-${line.startMs}`}
+                                                type="button"
+                                                data-poster-lyric-idx={idx}
+                                                onClick={() =>
+                                                  toggleLyricLine(idx)
+                                                }
+                                                className={`btn-press btn-press-card flex w-full items-start gap-2.5 rounded-xl border px-3 py-2 text-left ${
+                                                  checked
+                                                    ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                                                    : 'border-transparent bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
+                                                }`}
+                                              >
+                                                <span
+                                                  className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-md border ${
+                                                    checked
+                                                      ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
+                                                      : 'border-[var(--glass-border-strong)] bg-transparent'
+                                                  }`}
+                                                >
+                                                  {checked && (
+                                                    <Check
+                                                      className="h-2.5 w-2.5"
+                                                      strokeWidth={3}
+                                                    />
+                                                  )}
+                                                </span>
+                                                <div className="min-w-0 flex-1">
+                                                  <div className="flex items-start justify-between gap-2">
+                                                    <p className="text-[12.5px] leading-snug">
+                                                      {line.text}
+                                                    </p>
+                                                    {isNowLine && (
+                                                      <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[9.5px] font-semibold text-[var(--accent-ink)]">
+                                                        在播
+                                                      </span>
+                                                    )}
+                                                  </div>
+                                                  {posterShowTrans &&
+                                                    line.trans && (
+                                                      <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-tertiary)]">
+                                                        {line.trans}
+                                                      </p>
+                                                    )}
+                                                </div>
+                                              </button>
+                                            );
+                                          }
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <div className="flex flex-1 flex-col gap-1.5">
+                                        <textarea
+                                          value={posterManualText}
+                                          onChange={(e) =>
+                                            setPosterManualText(e.target.value)
+                                          }
+                                          rows={6}
+                                          placeholder={`输入 1–${MAX_POSTER_LYRIC_LINES} 行海报文字（每行一句）...`}
+                                          style={{
+                                            boxShadow: CONTROL_WELL_SHADOW,
+                                          }}
+                                          className="min-h-[180px] flex-1 resize-none rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] p-3.5 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-border)]"
+                                        />
+                                        <p className="text-[11px] tabular-nums text-[var(--text-tertiary)]">
+                                          已输入 {posterLines.length} /{' '}
+                                          {MAX_POSTER_LYRIC_LINES} 行
+                                        </p>
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  {/* Step 3: Collapsible Fine-Tuning Details (keeps default UI super clean) */}
+                                  <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg-inset)]">
+                                    <button
+                                      type="button"
+                                      aria-expanded={posterAdvancedOpen}
+                                      onClick={() =>
+                                        setPosterAdvancedOpen((v) => !v)
+                                      }
+                                      className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left"
+                                    >
+                                      <div className="flex items-center gap-2 min-w-0">
+                                        <span className="text-[12px] font-semibold text-[var(--text-primary)] shrink-0">
+                                          3. 排版与署名
+                                        </span>
+                                        <span className="truncate text-[11px] text-[var(--text-tertiary)]">
+                                          {POSTER_FONTS.find(
+                                            (f) => f.id === posterFont
+                                          )?.shortLabel ?? '默认字体'}{' '}
+                                          ·{' '}
+                                          {resolvedPosterPlatformBadge.visible
+                                            ? resolvedPosterPlatformBadge.shortLabel
+                                            : '无署名'}
+                                        </span>
+                                      </div>
+                                      <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-tertiary)] shrink-0">
+                                        <span>
+                                          {posterAdvancedOpen ? '收起' : '展开'}
+                                        </span>
+                                        <ChevronDown
+                                          className={`h-3.5 w-3.5 transition-transform duration-200 ${
+                                            posterAdvancedOpen
+                                              ? 'rotate-180'
+                                              : ''
+                                          }`}
+                                        />
+                                      </span>
+                                    </button>
+
+                                    <AnimatePresence initial={false}>
+                                      {posterAdvancedOpen && (
+                                        <motion.div
+                                          key="poster-advanced-panel"
+                                          initial={
+                                            prefersReducedMotion
+                                              ? { opacity: 0 }
+                                              : { opacity: 0, height: 0 }
+                                          }
+                                          animate={{
+                                            opacity: 1,
+                                            height: 'auto',
+                                          }}
+                                          exit={
+                                            prefersReducedMotion
+                                              ? { opacity: 0 }
+                                              : { opacity: 0, height: 0 }
+                                          }
+                                          transition={{
+                                            duration: prefersReducedMotion
+                                              ? 0.08
+                                              : 0.2,
+                                            ease: EASE_OUT_CUBIC,
+                                          }}
+                                          className="overflow-hidden border-t border-[var(--glass-border)]"
+                                        >
+                                          <div className="space-y-3 p-3.5">
+                                            <div className="flex flex-wrap items-center gap-2">
+                                              <span className="w-10 shrink-0 text-[11px] font-medium text-[var(--text-tertiary)]">
+                                                字体
+                                              </span>
+                                              <div className="flex flex-1 flex-wrap gap-1.5">
+                                                {POSTER_FONTS.map((f) => {
+                                                  const active =
+                                                    posterFont === f.id;
+                                                  return (
+                                                    <button
+                                                      key={f.id}
+                                                      type="button"
+                                                      onClick={() =>
+                                                        setPosterFont(f.id)
+                                                      }
+                                                      style={{
+                                                        fontFamily: f.family,
+                                                      }}
+                                                      className={`btn-press rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                                                        active
+                                                          ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                                          : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                                      }`}
+                                                    >
+                                                      {f.shortLabel}
+                                                    </button>
+                                                  );
+                                                })}
+                                              </div>
+                                            </div>
+
+                                            <div className="flex flex-wrap items-center justify-between gap-3">
+                                              <div className="flex items-center gap-2">
+                                                <span className="w-10 shrink-0 text-[11px] font-medium text-[var(--text-tertiary)]">
+                                                  字号
+                                                </span>
+                                                <SettingsSegmented
+                                                  options={
+                                                    posterFontScaleOptions
+                                                  }
+                                                  value={posterFontScale}
+                                                  onChange={setPosterFontScale}
+                                                  layoutId="scaiom-studio-poster-scale"
+                                                  ariaLabel="海报字号缩放"
+                                                  size="sm"
+                                                  buttonClassName="px-2 py-0.5 text-[10.5px]"
+                                                />
+                                              </div>
+
+                                              <div className="flex items-center gap-2">
+                                                <span className="shrink-0 text-[11px] font-medium text-[var(--text-tertiary)]">
+                                                  对齐
+                                                </span>
+                                                <SettingsSegmented
+                                                  options={posterAlignOptions}
+                                                  value={posterTextAlign}
+                                                  onChange={setPosterTextAlign}
+                                                  layoutId="scaiom-studio-poster-align"
+                                                  ariaLabel="海报歌词对齐方式"
+                                                  size="sm"
+                                                  buttonClassName="px-2 py-0.5 text-[10.5px]"
+                                                />
+                                              </div>
+                                            </div>
+
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                              <div className="flex flex-wrap items-center gap-2">
+                                                <span className="w-10 shrink-0 text-[11px] font-medium text-[var(--text-tertiary)]">
+                                                  署名
+                                                </span>
+                                                <div className="flex flex-wrap gap-1">
+                                                  {POSTER_PLATFORM_MODES.map(
+                                                    (pm) => {
+                                                      const active =
+                                                        posterPlatformMode ===
+                                                        pm.id;
+                                                      return (
+                                                        <button
+                                                          key={pm.id}
+                                                          type="button"
+                                                          title={pm.desc}
+                                                          onClick={() =>
+                                                            setPosterPlatformMode(
+                                                              pm.id
+                                                            )
+                                                          }
+                                                          className={`btn-press inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${
+                                                            active
+                                                              ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                                              : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                                          }`}
+                                                        >
+                                                          {pm.dots.length >
+                                                            0 && (
+                                                            <span className="inline-flex items-center gap-0.5">
+                                                              {pm.dots.map(
+                                                                (
+                                                                  dotColor,
+                                                                  idx
+                                                                ) => (
+                                                                  <span
+                                                                    key={`${pm.id}-${idx}`}
+                                                                    className="h-1.5 w-1.5 rounded-full"
+                                                                    style={{
+                                                                      backgroundColor:
+                                                                        dotColor,
+                                                                    }}
+                                                                  />
+                                                                )
+                                                              )}
+                                                            </span>
+                                                          )}
+                                                          <span>
+                                                            {pm.shortLabel}
+                                                          </span>
+                                                        </button>
+                                                      );
+                                                    }
+                                                  )}
+                                                </div>
+                                              </div>
+
+                                              <div className="flex items-center gap-1.5">
+                                                <button
+                                                  type="button"
+                                                  aria-pressed={posterShowDate}
+                                                  onClick={() =>
+                                                    setPosterShowDate((v) => !v)
+                                                  }
+                                                  className={`btn-press rounded-full border px-2.5 py-0.5 text-[10.5px] font-medium ${
+                                                    posterShowDate
+                                                      ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                                      : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]'
+                                                  }`}
+                                                >
+                                                  日期
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  aria-pressed={posterShowAlbum}
+                                                  onClick={() =>
+                                                    setPosterShowAlbum(
+                                                      (v) => !v
+                                                    )
+                                                  }
+                                                  className={`btn-press rounded-full border px-2.5 py-0.5 text-[10.5px] font-medium ${
+                                                    posterShowAlbum
+                                                      ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                                      : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]'
+                                                  }`}
+                                                >
+                                                  专辑名
+                                                </button>
+                                              </div>
+                                            </div>
+                                          </div>
+                                        </motion.div>
+                                      )}
+                                    </AnimatePresence>
+                                  </div>
+                                </div>
+                              </motion.section>
+                            )}
+                          </AnimatePresence>
                         </div>
                       )}
                     </motion.div>

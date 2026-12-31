@@ -540,6 +540,8 @@ class AudioStudioController {
   // Live Concert 5-Stage Physical Acoustics prefs (with 2D venue seat coordinates)
   private concertSettings: ConcertModeSettings =
     this.resolveNormalizedConcertSettings(CONCERT_MODE_DEFAULTS);
+  private concertVenuePickedInSession = false;
+  private concertProfilePickedInSession = false;
 
   // Master music volume / sleep / duck state
   private musicLinearVolume = 0.78;
@@ -766,9 +768,8 @@ class AudioStudioController {
           eqPresetId?: EqPresetId;
           eqGains?: number[];
         };
-        if (typeof parsed.eqEnabled === 'boolean') {
-          this.eqEnabled = parsed.eqEnabled;
-        }
+        // EQ defaults to OFF on launch; preserve saved curve & preset selection.
+        this.eqEnabled = false;
         if (Array.isArray(parsed.eqGains) && parsed.eqGains.length === 10) {
           this.eqGains = parsed.eqGains.map((g) => clampGain(g));
         }
@@ -807,29 +808,13 @@ class AudioStudioController {
           stereoWidth?: number;
           crossfeedEnabled?: boolean;
         };
-        if (
-          parsed.loudnessMode === 'off' ||
-          parsed.loudnessMode === 'gentle' ||
-          parsed.loudnessMode === 'night'
-        ) {
-          this.loudnessMode = parsed.loudnessMode;
-        }
-        if (
-          parsed.spatialRoom === 'off' ||
-          parsed.spatialRoom === 'studio' ||
-          parsed.spatialRoom === 'hall' ||
-          parsed.spatialRoom === 'vinyl-room'
-        ) {
-          this.spatialRoom = parsed.spatialRoom;
-        }
+        // All studio acoustic enhancements default to OFF on launch; preserve wet preference.
+        this.loudnessMode = 'off';
+        this.spatialRoom = 'off';
+        this.stereoWidth = 1.0;
+        this.crossfeedEnabled = false;
         if (typeof parsed.spatialWet === 'number') {
           this.spatialWet = clampSpatialWet(parsed.spatialWet);
-        }
-        if (typeof parsed.stereoWidth === 'number') {
-          this.stereoWidth = clampStereoWidth(parsed.stereoWidth);
-        }
-        if (typeof parsed.crossfeedEnabled === 'boolean') {
-          this.crossfeedEnabled = parsed.crossfeedEnabled;
         }
       }
     } catch {
@@ -840,7 +825,16 @@ class AudioStudioController {
       const rawConcert = window.localStorage.getItem(CONCERT_STORAGE_KEY);
       if (rawConcert) {
         const parsed = JSON.parse(rawConcert) as Partial<ConcertModeSettings>;
-        this.concertSettings = this.resolveNormalizedConcertSettings(parsed);
+        const defaultSoFiSeat = getDefaultSeatForVenue('stadium');
+        // Concert mode defaults to OFF on launch with SoFi Stadium + Classic Original preferred.
+        this.concertSettings = this.resolveNormalizedConcertSettings({
+          ...parsed,
+          enabled: false,
+          venue: 'stadium',
+          profile: 'classic',
+          seatX: defaultSoFiSeat.seatX,
+          seatY: defaultSoFiSeat.seatY,
+        });
       }
     } catch {
       // Ignore malformed concert mode prefs
@@ -2497,7 +2491,41 @@ class AudioStudioController {
   public setConcertModeEnabled(enabled: boolean): void {
     const next = Boolean(enabled);
     if (this.concertSettings.enabled === next) return;
-    this.concertSettings = { ...this.concertSettings, enabled: next };
+    if (next) {
+      const preferredVenue: ConcertVenueId = this.concertVenuePickedInSession
+        ? this.concertSettings.venue
+        : 'stadium';
+      const preferredProfile: ConcertAcousticProfile =
+        this.concertProfilePickedInSession
+          ? (this.concertSettings.profile ?? 'classic')
+          : 'classic';
+      const venueSwitched = preferredVenue !== this.concertSettings.venue;
+      if (venueSwitched) {
+        const defaultSeat = getDefaultSeatForVenue(preferredVenue);
+        const telemetry = resolveConcertSeatTelemetry(preferredVenue, defaultSeat);
+        this.concertSettings = {
+          ...this.concertSettings,
+          enabled: true,
+          venue: preferredVenue,
+          profile: preferredProfile,
+          seatX: telemetry.seatX,
+          seatY: telemetry.seatY,
+          seatDistance: clampConcertUnit(
+            telemetry.seatDistance,
+            CONCERT_MODE_DEFAULTS.seatDistance
+          ),
+        };
+      } else {
+        this.concertSettings = {
+          ...this.concertSettings,
+          enabled: true,
+          venue: preferredVenue,
+          profile: preferredProfile,
+        };
+      }
+    } else {
+      this.concertSettings = { ...this.concertSettings, enabled: false };
+    }
     this.applySpatialParamsSmoothly();
     this.applyConcertParamsSmoothly();
     this.persistConcert();
@@ -2506,6 +2534,7 @@ class AudioStudioController {
 
   public setConcertVenue(venue: ConcertVenueId, autoEnable = true): void {
     if (!isConcertVenueId(venue)) return;
+    this.concertVenuePickedInSession = true;
     const nextEnabled = autoEnable ? true : this.concertSettings.enabled;
     const venueChanged = this.concertSettings.venue !== venue;
     if (!venueChanged && this.concertSettings.enabled === nextEnabled) {
@@ -2544,6 +2573,7 @@ class AudioStudioController {
     autoEnable = true
   ): void {
     if (!isConcertAcousticProfile(profile)) return;
+    this.concertProfilePickedInSession = true;
     const currentProfile: ConcertAcousticProfile = isConcertAcousticProfile(
       this.concertSettings.profile
     )

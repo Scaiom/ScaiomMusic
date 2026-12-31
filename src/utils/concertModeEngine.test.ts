@@ -114,8 +114,8 @@ export async function runConcertModeEngineTests(): Promise<{ passed: number }> {
     assert(CONCERT_VENUES.length === 3, 'three physical venues registered');
     assert(CONCERT_VENUES[2].name.includes('SoFi'), 'stadium venue reflects SoFi 360° identity');
     assert(CONCERT_MODE_DEFAULTS.enabled === false, 'concert mode defaults to off');
-    assert(CONCERT_MODE_DEFAULTS.venue === 'arena', 'arena is default recommended venue');
-    assert(CONCERT_MODE_DEFAULTS.profile === 'classic', 'classic is default backward-compatible profile');
+    assert(CONCERT_MODE_DEFAULTS.venue === 'stadium', 'SoFi stadium is default preferred venue');
+    assert(CONCERT_MODE_DEFAULTS.profile === 'classic', 'classic is default preferred profile');
     assert(CONCERT_ACOUSTIC_PROFILES.length === 3, 'three acoustic profiles exported');
     assert(
       CONCERT_ACOUSTIC_PROFILES.map((p) => p.id).join(',') === 'classic,imax-film,fancam-live',
@@ -148,7 +148,7 @@ export async function runConcertModeEngineTests(): Promise<{ passed: number }> {
       seatX: -1.6,
       seatY: 0.55,
     });
-    assert(normalized.venue === 'arena', 'invalid venue falls back to arena');
+    assert(normalized.venue === 'stadium', 'invalid venue falls back to stadium (SoFi)');
     assert(normalized.profile === 'classic', 'invalid profile falls back to classic');
     assert(
       normalizeConcertSettings({ profile: 'imax-film' }).profile === 'imax-film' &&

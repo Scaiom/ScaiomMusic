@@ -118,7 +118,7 @@ export const CONCERT_CROWD_FORMANT_HZ = [440, 980, 1850, 2900] as const;
 
 export const CONCERT_MODE_DEFAULTS: Readonly<ConcertModeSettings> = {
   enabled: false,
-  venue: 'arena',
+  venue: 'stadium',
   profile: 'classic',
   presence: 0.62,
   bassPunch: 0.58,

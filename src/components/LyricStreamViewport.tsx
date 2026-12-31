@@ -413,12 +413,6 @@ const VIEWPORT_MASK_CENTER =
 const VIEWPORT_MASK_LEFT =
   'linear-gradient(to bottom, transparent 0%, transparent 1.2%, rgba(0,0,0,0.06) 4.2%, rgba(0,0,0,0.24) 7.5%, rgba(0,0,0,0.56) 11.5%, rgba(0,0,0,0.84) 15.5%, black 20%, black 80%, rgba(0,0,0,0.84) 85%, rgba(0,0,0,0.54) 89.2%, rgba(0,0,0,0.22) 93.2%, rgba(0,0,0,0.05) 96.4%, transparent 99%, transparent 100%)';
 
-const CROSSHAIR_BEAM_CENTER =
-  'linear-gradient(90deg, rgba(255,255,255,0.32) 0%, rgba(255,255,255,0.04) 24%, rgba(255,255,255,0.02) 50%, rgba(255,255,255,0.04) 76%, rgba(255,255,255,0.32) 100%)';
-
-const CROSSHAIR_BEAM_LEFT =
-  'linear-gradient(90deg, rgba(255,255,255,0.24) 0%, rgba(255,255,255,0.03) 10%, rgba(255,255,255,0.03) 58%, rgba(255,255,255,0.32) 100%)';
-
 function smoothstep(edge0: number, edge1: number, x: number): number {
   if (edge1 <= edge0) return x >= edge1 ? 1 : 0;
   const t = clamp01((x - edge0) / (edge1 - edge0));
@@ -2370,7 +2364,6 @@ export function LyricStreamViewport({
   );
   const manualBrowsingRef = useRef<boolean>(false);
   const isHoveringLineRef = useRef<boolean>(false);
-  const isHoveringCrosshairRef = useRef<boolean>(false);
   const searchOpenRef = useRef<boolean>(toolUi.searchOpen);
   const alignModeRef = useRef<boolean>(toolUi.alignMode);
   const selectedRangeRef = useRef<{ start: number; end: number } | null>(null);
@@ -4774,7 +4767,6 @@ export function LyricStreamViewport({
     if (
       !manualBrowsingRef.current ||
       isHoveringLineRef.current ||
-      isHoveringCrosshairRef.current ||
       searchOpenRef.current ||
       alignModeRef.current ||
       selectedRangeRef.current !== null
@@ -4785,7 +4777,6 @@ export function LyricStreamViewport({
       manualTimerRef.current = null;
       if (
         isHoveringLineRef.current ||
-        isHoveringCrosshairRef.current ||
         searchOpenRef.current ||
         alignModeRef.current ||
         selectedRangeRef.current !== null
@@ -6020,12 +6011,6 @@ export function LyricStreamViewport({
     depthBlurAmount
   );
   const introGap = interludeMap.get(-1);
-  const browsingLine =
-    isManualBrowsing &&
-    browsingTargetIndex !== null &&
-    lines[browsingTargetIndex]
-      ? lines[browsingTargetIndex]
-      : null;
   const hasSelectedTrans = selectedLineIndices.some((idx) =>
     Boolean(lines[idx]?.trans?.trim())
   );
@@ -6280,52 +6265,6 @@ export function LyricStreamViewport({
           })}
         </div>
       </div>
-
-      {/* Minimalist Center-Axis Time Crosshair & Play-From-Here Button during Manual Wheel Browse */}
-      {!isUnsynced &&
-        isManualBrowsing &&
-        browsingLine &&
-        browsingTargetIndex !== null && (
-        <div
-          style={{
-            top: `${effectiveAnchorRatio * 100}%`,
-            animation: 'popoverIn 150ms var(--ease-out) both',
-          }}
-          className="pointer-events-none absolute inset-x-11 -translate-y-1/2 z-20 flex items-center gap-2.5"
-        >
-          <span
-            style={{ backgroundColor: stageOverlayBg }}
-            className="px-2 py-0.5 rounded-full border border-white/[0.16] backdrop-blur-2xl backdrop-saturate-[165%] text-[11px] font-medium tabular-nums text-white/85 shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_0_0_0.5px_rgba(2,5,14,0.48),0_4px_14px_rgba(4,7,15,0.3)]"
-          >
-            {formatLineTime(browsingLine.startMs)}
-          </span>
-          <div
-            aria-hidden="true"
-            style={{
-              backgroundImage:
-                align === 'center' ? CROSSHAIR_BEAM_CENTER : CROSSHAIR_BEAM_LEFT,
-            }}
-            className="h-px flex-1"
-          />
-          <button
-            type="button"
-            onMouseEnter={() => {
-              isHoveringCrosshairRef.current = true;
-              cancelManualRefocusTimer();
-            }}
-            onMouseLeave={() => {
-              isHoveringCrosshairRef.current = false;
-              scheduleManualRefocusTimer();
-            }}
-            onClick={() => handleSeekLine(browsingLine, browsingTargetIndex)}
-            style={{ backgroundColor: stageOverlayBg }}
-            className="btn-press pointer-events-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-full hover:border-white/[0.3] border border-white/[0.2] backdrop-blur-2xl backdrop-saturate-[165%] text-[11.5px] font-medium text-white/95 shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_0_0_0.5px_rgba(2,5,14,0.48),0_6px_20px_rgba(4,7,15,0.38)]"
-          >
-            <Play className="w-3 h-3 fill-current" />
-            <span>从此处播</span>
-          </button>
-        </div>
-      )}
 
       {/* One-Click Line Alignment Guidance Pill */}
       {!isUnsynced && toolUi.alignMode && (

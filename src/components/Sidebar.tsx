@@ -45,10 +45,8 @@ import { audioStudio } from '../services/audioStudio';
 import {
   COMPOSITOR_EASE_OUT,
   POPOVER_EXIT_TRANSITION,
-  SIDEBAR_REORDER_TRANSITION,
   SIDEBAR_TOOLTIP_FADE_TRANSITION,
   SIDEBAR_TOOLTIP_GLIDE_TRANSITION,
-  SIDEBAR_TRACK_TRANSITION,
   SPRING_POPOVER,
   getIconSpringTransition,
   useAppReducedMotion,
@@ -168,6 +166,152 @@ interface TruncatedPlaylistTip {
 }
 
 type TrackTransitionMode = 'instant' | 'glide' | 'reorder';
+
+interface SpringTrackSample {
+  offset: number;
+  x: number;
+  y: number;
+  scaleX: number;
+  scaleY: number;
+}
+
+/**
+ * Sample a damped harmonic oscillator (RK4 integration) into normalized WAAPI keyframes.
+ * Produces authentic physical spring glide + subtle velocity-coupled liquid stretch
+ * running 100% on the GPU compositor thread without any JS per-frame RAF loop.
+ */
+function buildSpringTrackKeyframes(
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  fromOpacity: number,
+  toOpacity: number,
+  opts: {
+    stiffness: number;
+    damping: number;
+    mass: number;
+    durationSec: number;
+    maxStretchY: number;
+    maxSquashX: number;
+    steps?: number;
+  }
+): Keyframe[] {
+  const {
+    stiffness,
+    damping,
+    mass,
+    durationSec,
+    maxStretchY,
+    maxSquashX,
+    steps = 22,
+  } = opts;
+  const dx = toX - fromX;
+  const dy = toY - fromY;
+  const dist = Math.hypot(dx, dy);
+
+  // Sub-step integration for numerical accuracy
+  const subSteps = 4;
+  const dt = durationSec / (steps * subSteps);
+  let pos = 0; // normalized 0 -> 1
+  let vel = 0;
+
+  const samples: SpringTrackSample[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const tNorm = i / steps;
+    const clampedPos = i === 0 ? 0 : i === steps ? 1 : pos;
+    const x = fromX + dx * clampedPos;
+    const y = fromY + dy * clampedPos;
+
+    // Velocity-proportional subtle liquid stretch along vertical travel (0 at rest endpoints)
+    const speedPxPerSec = Math.abs(vel) * dist;
+    const stretchRaw =
+      i === 0 || i === steps || dist < 6
+        ? 0
+        : Math.min(1, speedPxPerSec / 1400);
+    const smoothStretch = stretchRaw * stretchRaw * (3 - 2 * stretchRaw);
+    const scaleY = 1 + smoothStretch * maxStretchY;
+    const scaleX = 1 - smoothStretch * maxSquashX;
+
+    samples.push({ offset: tNorm, x, y, scaleX, scaleY });
+
+    if (i < steps) {
+      for (let s = 0; s < subSteps; s++) {
+        const accel = (p: number, v: number) =>
+          (stiffness * (1 - p) - damping * v) / mass;
+        const k1p = vel;
+        const k1v = accel(pos, vel);
+        const k2p = vel + 0.5 * dt * k1v;
+        const k2v = accel(pos + 0.5 * dt * k1p, vel + 0.5 * dt * k1v);
+        const k3p = vel + 0.5 * dt * k2v;
+        const k3v = accel(pos + 0.5 * dt * k2p, vel + 0.5 * dt * k2v);
+        const k4p = vel + dt * k3v;
+        const k4v = accel(pos + dt * k3p, vel + dt * k3v);
+        pos += (dt / 6) * (k1p + 2 * k2p + 2 * k3p + k4p);
+        vel += (dt / 6) * (k1v + 2 * k2v + 2 * k3v + k4v);
+      }
+    }
+  }
+
+  return samples.map((s, idx) => {
+    const opacity =
+      idx === 0
+        ? fromOpacity
+        : idx === samples.length - 1
+          ? toOpacity
+          : fromOpacity + (toOpacity - fromOpacity) * Math.min(1, s.offset * 1.8);
+    const tf =
+      Math.abs(s.scaleX - 1) < 0.001 && Math.abs(s.scaleY - 1) < 0.001
+        ? `translate3d(${s.x.toFixed(2)}px, ${s.y.toFixed(2)}px, 0)`
+        : `translate3d(${s.x.toFixed(2)}px, ${s.y.toFixed(2)}px, 0) scale(${s.scaleX.toFixed(4)}, ${s.scaleY.toFixed(4)})`;
+    return {
+      offset: s.offset,
+      transform: tf,
+      opacity: Number(opacity.toFixed(3)),
+    };
+  });
+}
+
+/** Read the live compositor transform (x, y) and opacity of an element even mid-animation. */
+function readLiveElementVisual(
+  el: HTMLElement | null,
+  fallbackX: number,
+  fallbackY: number,
+  fallbackOpacity: number
+): { x: number; y: number; opacity: number } {
+  if (!el || typeof window === 'undefined') {
+    return { x: fallbackX, y: fallbackY, opacity: fallbackOpacity };
+  }
+  const cs = window.getComputedStyle(el);
+  let x = fallbackX;
+  let y = fallbackY;
+  const tf = cs.transform;
+  if (tf && tf !== 'none') {
+    try {
+      if (typeof DOMMatrixReadOnly !== 'undefined') {
+        const m = new DOMMatrixReadOnly(tf);
+        if (Number.isFinite(m.m41) && Number.isFinite(m.m42)) {
+          x = m.m41;
+          y = m.m42;
+        }
+      } else {
+        const match = tf.match(/matrix\(([^)]+)\)/);
+        if (match) {
+          const parts = match[1].split(',').map((n) => parseFloat(n.trim()));
+          if (parts.length >= 6 && Number.isFinite(parts[4]) && Number.isFinite(parts[5])) {
+            x = parts[4];
+            y = parts[5];
+          }
+        }
+      }
+    } catch {
+      // keep fallback coordinates
+    }
+  }
+  const parsedOp = parseFloat(cs.opacity);
+  const opacity = Number.isFinite(parsedOp) ? parsedOp : fallbackOpacity;
+  return { x, y, opacity };
+}
 
 function snapToDevicePixel(value: number): number {
   const dpr =
@@ -294,6 +438,7 @@ const SidebarInner: React.FC = () => {
 
       let done = false;
       let rafId: number | null = null;
+      let raf2Id: number | null = null;
       let postPaintTimerId: number | null = null;
       let fallbackTimerId: number | null = null;
 
@@ -301,6 +446,10 @@ const SidebarInner: React.FC = () => {
         if (rafId !== null) {
           window.cancelAnimationFrame(rafId);
           rafId = null;
+        }
+        if (raf2Id !== null) {
+          window.cancelAnimationFrame(raf2Id);
+          raf2Id = null;
         }
         if (postPaintTimerId !== null) {
           window.clearTimeout(postPaintTimerId);
@@ -319,13 +468,16 @@ const SidebarInner: React.FC = () => {
         commitRoute();
       };
 
-      // Yield until Frame 1 commits the CSS transform transition to the GPU compositor thread
-      // before React mounts the heavy destination page on the main thread.
+      // Yield two animation frames so the GPU compositor thread latches onto Frame 1 of the
+      // WAAPI spring glide BEFORE React mounts a heavy destination page on the main thread.
       rafId = window.requestAnimationFrame(() => {
         rafId = null;
-        postPaintTimerId = window.setTimeout(fireOnce, 0);
+        raf2Id = window.requestAnimationFrame(() => {
+          raf2Id = null;
+          postPaintTimerId = window.setTimeout(fireOnce, 0);
+        });
       });
-      fallbackTimerId = window.setTimeout(fireOnce, 36);
+      fallbackTimerId = window.setTimeout(fireOnce, 52);
 
       pendingNavCancelRef.current = () => {
         done = true;
@@ -448,6 +600,16 @@ const SidebarInner: React.FC = () => {
   const everMountedTrackRef = useRef(false);
   const lastTargetRectRef = useRef<MeasuredTrackRect | null>(null);
   const lastActiveTrackIdRef = useRef<SidebarTrackId | null>(null);
+  const activeTrackIdRef = useRef<SidebarTrackId | null>(activeTrackId);
+  activeTrackIdRef.current = activeTrackId;
+  const pillAnimRef = useRef<Animation | null>(null);
+  const indicatorAnimRef = useRef<Animation | null>(null);
+  const trackAnimSeqRef = useRef(0);
+  const lastObservedSizeRef = useRef<{ asideW: number; asideH: number; navH: number }>({
+    asideW: 0,
+    asideH: 0,
+    navH: 0,
+  });
   const appliedTrackPosRef = useRef<{
     x: number;
     y: number;
@@ -552,6 +714,25 @@ const SidebarInner: React.FC = () => {
     [rebuildGeometryCache]
   );
 
+  const cancelRunningTrackAnims = useCallback(() => {
+    if (pillAnimRef.current) {
+      try {
+        pillAnimRef.current.cancel();
+      } catch {
+        // ignore
+      }
+      pillAnimRef.current = null;
+    }
+    if (indicatorAnimRef.current) {
+      try {
+        indicatorAnimRef.current.cancel();
+      } catch {
+        // ignore
+      }
+      indicatorAnimRef.current = null;
+    }
+  }, []);
+
   const applyTrackVisual = useCallback(
     (
       x: number,
@@ -562,26 +743,117 @@ const SidebarInner: React.FC = () => {
     ) => {
       const pillEl = pillRef.current;
       const indicatorEl = indicatorRef.current;
-      const cssTransition =
-        mode === 'instant' || prefersReducedMotion
-          ? 'none'
-          : mode === 'reorder'
-            ? SIDEBAR_REORDER_TRANSITION
-            : SIDEBAR_TRACK_TRANSITION;
+      const prev = appliedTrackPosRef.current;
+      const animSeq = ++trackAnimSeqRef.current;
 
+      const useInstant =
+        mode === 'instant' ||
+        prefersReducedMotion ||
+        typeof Element === 'undefined' ||
+        typeof pillEl?.animate !== 'function';
+
+      if (useInstant) {
+        cancelRunningTrackAnims();
+        if (pillEl) {
+          pillEl.style.transition = 'none';
+          pillEl.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+          pillEl.style.opacity = String(opacity);
+        }
+        if (indicatorEl) {
+          indicatorEl.style.transition = 'none';
+          indicatorEl.style.transform = `translate3d(0px, ${barY}px, 0)`;
+          indicatorEl.style.opacity = String(opacity);
+        }
+        appliedTrackPosRef.current = { x, y, barY, opacity };
+        return;
+      }
+
+      // Snapshot true live mid-flight compositor positions BEFORE canceling running animations
+      const livePill = readLiveElementVisual(pillEl, prev.x, prev.y, prev.opacity);
+      const liveInd = readLiveElementVisual(indicatorEl, 0, prev.barY, prev.opacity);
+      cancelRunningTrackAnims();
+
+      // Write final static resting values underneath WAAPI so once finished/canceled it lands cleanly
       if (pillEl) {
-        pillEl.style.transition = cssTransition;
+        pillEl.style.transition = 'none';
         pillEl.style.transform = `translate3d(${x}px, ${y}px, 0)`;
         pillEl.style.opacity = String(opacity);
       }
       if (indicatorEl) {
-        indicatorEl.style.transition = cssTransition;
+        indicatorEl.style.transition = 'none';
         indicatorEl.style.transform = `translate3d(0px, ${barY}px, 0)`;
         indicatorEl.style.opacity = String(opacity);
       }
       appliedTrackPosRef.current = { x, y, barY, opacity };
+
+      const isReorder = mode === 'reorder';
+      const pillDurMs = isReorder ? 240 : 340;
+      const indDurMs = isReorder ? 260 : 370;
+
+      if (pillEl) {
+        const pillFrames = buildSpringTrackKeyframes(
+          livePill.x,
+          livePill.y,
+          x,
+          y,
+          livePill.opacity,
+          opacity,
+          {
+            stiffness: isReorder ? 460 : 390,
+            damping: isReorder ? 32 : 29,
+            mass: 0.85,
+            durationSec: pillDurMs / 1000,
+            maxStretchY: isReorder ? 0.03 : 0.055,
+            maxSquashX: isReorder ? 0.02 : 0.038,
+          }
+        );
+        const anim = pillEl.animate(pillFrames, {
+          duration: pillDurMs,
+          easing: 'linear',
+          fill: 'none',
+        });
+        pillAnimRef.current = anim;
+        anim.onfinish = () => {
+          if (trackAnimSeqRef.current === animSeq && pillAnimRef.current === anim) {
+            pillAnimRef.current = null;
+          }
+        };
+      }
+
+      if (indicatorEl) {
+        const indFrames = buildSpringTrackKeyframes(
+          0,
+          liveInd.y,
+          0,
+          barY,
+          liveInd.opacity,
+          opacity,
+          {
+            stiffness: isReorder ? 420 : 340,
+            damping: isReorder ? 30 : 26.5,
+            mass: 0.9,
+            durationSec: indDurMs / 1000,
+            maxStretchY: isReorder ? 0.14 : 0.28,
+            maxSquashX: 0,
+          }
+        );
+        const anim = indicatorEl.animate(indFrames, {
+          duration: indDurMs,
+          easing: 'linear',
+          fill: 'none',
+        });
+        indicatorAnimRef.current = anim;
+        anim.onfinish = () => {
+          if (
+            trackAnimSeqRef.current === animSeq &&
+            indicatorAnimRef.current === anim
+          ) {
+            indicatorAnimRef.current = null;
+          }
+        };
+      }
     },
-    [prefersReducedMotion]
+    [cancelRunningTrackAnims, prefersReducedMotion]
   );
 
   const jumpTrackToRect = useCallback(
@@ -650,30 +922,24 @@ const SidebarInner: React.FC = () => {
 
     if (!hasPlacedTrackRef.current) {
       const isInitialPaint = !everMountedTrackRef.current;
-      jumpTrackToRect(rect, isInitialPaint);
-      if (!isInitialPaint) {
-        const pillEl = pillRef.current;
-        const indicatorEl = indicatorRef.current;
-        const targetBarY = snapToDevicePixel(
-          rect.centerY - SIDEBAR_INDICATOR_HEIGHT / 2
-        );
-        const fadeOnly = prefersReducedMotion ? 'none' : 'opacity 150ms ease-out';
-        if (pillEl) {
-          pillEl.style.transition = fadeOnly;
-          pillEl.style.transform = `translate3d(${rect.x}px, ${rect.y}px, 0)`;
-          pillEl.style.opacity = String(rect.viewportOpacity);
+      if (isInitialPaint) {
+        jumpTrackToRect(rect, true);
+      } else {
+        // Returning from a detached route (e.g., playlist/artist): glide smoothly from last anchor
+        // if available, otherwise fade in at target without abrupt snap.
+        if (lastTargetRectRef.current) {
+          glideTrackToRect(rect, 'glide');
+        } else {
+          jumpTrackToRect(rect, false);
+          applyTrackVisual(
+            rect.x,
+            rect.y,
+            snapToDevicePixel(rect.centerY - SIDEBAR_INDICATOR_HEIGHT / 2),
+            rect.viewportOpacity,
+            'glide'
+          );
+          lastTargetRectRef.current = rect;
         }
-        if (indicatorEl) {
-          indicatorEl.style.transition = fadeOnly;
-          indicatorEl.style.transform = `translate3d(0px, ${targetBarY}px, 0)`;
-          indicatorEl.style.opacity = String(rect.viewportOpacity);
-        }
-        appliedTrackPosRef.current = {
-          x: rect.x,
-          y: rect.y,
-          barY: targetBarY,
-          opacity: rect.viewportOpacity,
-        };
       }
       hasPlacedTrackRef.current = true;
       everMountedTrackRef.current = true;
@@ -706,14 +972,32 @@ const SidebarInner: React.FC = () => {
     rebuildGeometryCache,
   ]);
 
-  // Keep geometry cache & track tightly anchored during window resize or sidebar layout reflow
+  // Keep geometry cache & track tightly anchored during real window/sidebar resize.
+  // CRITICAL: Never depend on `activeTrackId` here so route switches never recreate ResizeObserver
+  // and emit an initial callback that cancels an active WAAPI glide!
   useEffect(() => {
     const syncOnResize = () => {
       updateNavScrollMask();
       if (dragSessionRef.current?.started) return;
+
+      const asideRect = asideRef.current?.getBoundingClientRect();
+      const navRect = navRef.current?.getBoundingClientRect();
+      const asideW = asideRect?.width ?? 0;
+      const asideH = asideRect?.height ?? 0;
+      const navH = navRect?.height ?? 0;
+      const prevSize = lastObservedSizeRef.current;
+      const sizeActuallyChanged =
+        Math.abs(prevSize.asideW - asideW) >= 0.5 ||
+        Math.abs(prevSize.asideH - asideH) >= 0.5 ||
+        Math.abs(prevSize.navH - navH) >= 0.5;
+      lastObservedSizeRef.current = { asideW, asideH, navH };
+
+      if (!sizeActuallyChanged) return;
+
       rebuildGeometryCache();
-      if (!activeTrackId || !hasPlacedTrackRef.current) return;
-      const rect = buttonGeoCacheRef.current.get(activeTrackId);
+      const curTrackId = activeTrackIdRef.current;
+      if (!curTrackId || !hasPlacedTrackRef.current) return;
+      const rect = buttonGeoCacheRef.current.get(curTrackId);
       if (!rect) return;
       const prev = lastTargetRectRef.current;
       if (
@@ -740,12 +1024,7 @@ const SidebarInner: React.FC = () => {
       ro?.disconnect();
       window.removeEventListener('resize', syncOnResize);
     };
-  }, [
-    activeTrackId,
-    jumpTrackToRect,
-    rebuildGeometryCache,
-    updateNavScrollMask,
-  ]);
+  }, [jumpTrackToRect, rebuildGeometryCache, updateNavScrollMask]);
 
   const handleNavScroll = useCallback(() => {
     updateNavScrollMask();
@@ -776,12 +1055,13 @@ const SidebarInner: React.FC = () => {
 
   useEffect(() => {
     return () => {
+      cancelRunningTrackAnims();
       pendingNavCancelRef.current?.();
       pendingNavCancelRef.current = null;
       cleanupDragListenersRef.current?.();
       cleanupDragListenersRef.current = null;
     };
-  }, []);
+  }, [cancelRunningTrackAnims]);
 
   // Right-click context menu for reordering sidebar buttons
   const [navContextMenu, setNavContextMenu] = useState<{
@@ -1863,13 +2143,15 @@ const SidebarInner: React.FC = () => {
         <span
           ref={indicatorRef}
           data-testid="sidebar-liquid-indicator"
-          className="pointer-events-none absolute left-0 top-0 h-[20px] w-[3px] overflow-hidden rounded-r-full opacity-0 will-change-transform"
+          className="pointer-events-none absolute left-0 top-0 h-[20px] w-[3px] overflow-hidden rounded-r-full will-change-transform"
           style={{
             background:
               'linear-gradient(180deg, var(--text-primary) 0%, var(--accent) 100%)',
             boxShadow: isFavoritesActive
               ? '0 0 8px rgba(251, 113, 133, 0.56), 0 0 3px rgba(251, 113, 133, 0.36)'
               : '0 0 9px var(--accent-glow)',
+            contain: 'layout style',
+            backfaceVisibility: 'hidden',
           }}
         >
           <span
@@ -1885,10 +2167,12 @@ const SidebarInner: React.FC = () => {
         <span
           ref={pillRef}
           data-testid="sidebar-liquid-pill"
-          className="pointer-events-none absolute left-0 top-0 h-[44px] w-[44px] overflow-hidden rounded-2xl opacity-0 will-change-transform"
+          className="pointer-events-none absolute left-0 top-0 h-[44px] w-[44px] overflow-hidden rounded-2xl will-change-transform"
           style={{
             backgroundColor: 'transparent',
             backgroundClip: 'padding-box',
+            contain: 'layout style',
+            backfaceVisibility: 'hidden',
             border: isFavoritesActive
               ? isLight
                 ? '1px solid rgba(244, 63, 94, 0.32)'

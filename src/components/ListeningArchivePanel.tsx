@@ -607,497 +607,13 @@ export const ListeningArchivePanel: React.FC<ListeningArchivePanelProps> = ({
   };
 
   return (
-    <section className="flex flex-col gap-3 rounded-[22px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-4">
-      {/* ----------------------------------------------------------------- */}
-      {/* 1. Luminous Hero Banner: 2026 Annual Report / Monthly Capsule     */}
-      {/* ----------------------------------------------------------------- */}
-      <div
-        className="relative overflow-hidden rounded-[20px] border p-3.5"
-        style={{
-          borderColor: 'var(--accent-glow)',
-          background: isLight
-            ? `linear-gradient(135deg, ${heroPrimary}24 0%, ${heroSecondary}22 58%, rgba(255,255,255,0.72) 100%)`
-            : `linear-gradient(135deg, ${heroPrimary}30 0%, ${heroSecondary}24 55%, rgba(14,18,32,0.76) 100%)`,
-          boxShadow: 'var(--glass-highlight)',
-        }}
-      >
-        {/* Decorative concentric vinyl arcs */}
-        <svg
-          aria-hidden="true"
-          viewBox="0 0 180 180"
-          className="pointer-events-none absolute -right-8 -top-10 h-36 w-36 opacity-25"
-        >
-          <circle
-            cx="90"
-            cy="90"
-            r="34"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1"
-            className="text-[var(--text-primary)]"
-          />
-          <circle
-            cx="90"
-            cy="90"
-            r="56"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1"
-            strokeDasharray="4 6"
-            className="text-[var(--text-primary)]"
-          />
-          <circle
-            cx="90"
-            cy="90"
-            r="78"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="0.9"
-            className="text-[var(--text-primary)]"
-          />
-        </svg>
-
-        {/* Top Mode Switcher + Streak Flame Chip */}
-        <div className="relative z-10 mb-2 flex flex-wrap items-center justify-between gap-2">
-          <div
-            role="tablist"
-            aria-label="听歌报告模式切换"
-            className="inline-flex items-center gap-0.5 rounded-full border border-[var(--glass-border-strong)] bg-[var(--glass-bg-inset,rgba(22,34,62,0.042))] dark:bg-[var(--glass-bg-inset,rgba(255,255,255,0.048))] p-0.5 backdrop-blur-md"
-          >
-            {(
-              [
-                { id: 'annual', label: '2026 年度报告' },
-                { id: 'monthly', label: '本月听歌胶囊' },
-              ] as const
-            ).map((m) => {
-              const active = heroMode === m.id;
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setHeroMode(m.id)}
-                  className={`btn-press relative rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
-                    active
-                      ? 'text-[var(--text-primary)]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="archive-hero-mode-pill"
-                      aria-hidden="true"
-                      transition={pillTransition}
-                      className="pointer-events-none absolute inset-0 rounded-full border border-[var(--accent-border,var(--accent-glow))] bg-[var(--glass-bg-active)]"
-                      style={{ borderRadius: 9999 }}
-                    />
-                  )}
-                  <span className="relative z-10">{m.label}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Listening Streak Flame Badge */}
-          <span
-            title={
-              streak.currentStreakDays > 0
-                ? `当前连续听歌 ${streak.currentStreakDays} 天 · 历史最长 ${streak.longestStreakDays} 天`
-                : '今日开始听歌点亮连续打卡火焰'
-            }
-            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold tabular-nums ${
-              streak.currentStreakDays > 0
-                ? streak.listenedToday
-                  ? 'border-[var(--tone-warn-border,rgba(217,119,6,0.35))] dark:border-[var(--tone-warn-border,rgba(251,191,36,0.40))] bg-[var(--tone-warn-bg,rgba(245,158,11,0.12))] dark:bg-[var(--tone-warn-bg,rgba(251,191,36,0.15))] text-[var(--tone-warn-fg,#b45309)] dark:text-[var(--tone-warn-fg,#fcd34d)]'
-                  : 'border-[var(--tone-warn-border,rgba(217,119,6,0.28))] dark:border-[var(--tone-warn-border,rgba(251,191,36,0.30))] bg-[var(--tone-warn-bg,rgba(245,158,11,0.09))] dark:bg-[var(--tone-warn-bg,rgba(251,191,36,0.10))] text-[var(--tone-warn-fg,#b45309)] dark:text-[var(--tone-warn-fg,#fcd34d)] opacity-90'
-                : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-tertiary)]'
-            }`}
-          >
-            <Flame
-              className={`h-3 w-3 ${
-                streak.currentStreakDays > 0
-                  ? 'text-[var(--tone-warn-fg,#d97706)] dark:text-[var(--tone-warn-fg,#fbbf24)] fill-amber-500/30 dark:fill-amber-400/40'
-                  : 'text-[var(--text-tertiary)]'
-              }`}
-            />
-            <span>
-              {streak.currentStreakDays > 0
-                ? `连听 ${streak.currentStreakDays} 天`
-                : '连听 0 天'}
-            </span>
-            {streak.currentStreakDays > 0 && !streak.listenedToday && (
-              <span className="opacity-75">· 今日待续</span>
-            )}
-          </span>
-        </div>
-
-        {/* Hero Body switching between Annual Report & Monthly Capsule */}
-        <AnimatePresence mode="wait" initial={false}>
-          {heroMode === 'annual' ? (
-            <motion.div
-              key="hero-annual"
-              initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 5 }}
-              animate={prefersReducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
-              exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -5 }}
-              transition={{
-                duration: prefersReducedMotion ? 0.06 : 0.18,
-                ease: EASE_OUT_CUBIC,
-              }}
-            >
-              <button
-                type="button"
-                onClick={onOpenAnnualReport}
-                className="btn-press group relative flex w-full items-center justify-between gap-3 text-left"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="inline-flex items-center gap-1 rounded-full border border-[var(--accent-border,var(--accent-glow))] bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold tracking-wide text-[var(--accent)]">
-                      <Sparkles className="h-2.5 w-2.5" />
-                      <span>2026 REWIND</span>
-                    </span>
-                    <span className="truncate text-[10.5px] font-medium text-[var(--text-secondary)]">
-                      {stats.yearly2026Summary.personaTitle}
-                    </span>
-                  </div>
-                  <h3 className="mt-1.5 text-[14.5px] font-bold tracking-tight text-[var(--text-primary)]">
-                    2026 年度听歌报告
-                  </h3>
-                  <p className="mt-0.5 truncate text-[11px] tabular-nums text-[var(--text-secondary)]">
-                    {stats.yearly2026Summary.totalListenMs > 0
-                      ? `今年已听 ${formatListeningDuration(stats.yearly2026Summary.totalListenMs)} · 活跃 ${stats.yearly2026Summary.activeDays} 天`
-                      : '查看年度统计与多规格纪念海报'}
-                  </p>
-                </div>
-
-                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--glass-border-strong)] bg-[var(--glass-bg-active)] text-[var(--text-primary)] shadow-sm transition-transform group-hover:translate-x-0.5">
-                  <ChevronRight className="h-4 w-4" />
-                </span>
-              </button>
-            </motion.div>
-          ) : (
-            <motion.div
-              key="hero-monthly"
-              initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 5 }}
-              animate={prefersReducedMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
-              exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -5 }}
-              transition={{
-                duration: prefersReducedMotion ? 0.06 : 0.18,
-                ease: EASE_OUT_CUBIC,
-              }}
-              className="space-y-2.5"
-            >
-              <div className="space-y-1.5">
-                {/* Capsule Badge + MoM Chip + Month Switcher Micro-Capsule */}
-                <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="inline-flex items-center gap-1 rounded-full border border-[var(--accent-border,var(--accent-glow))] bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold tracking-wide tabular-nums text-[var(--accent)]">
-                      <Calendar className="h-2.5 w-2.5" />
-                      <span>{monthlyReport.ym} CAPSULE</span>
-                    </span>
-                    {monthlyReport.momChangePct !== null && (
-                      <span
-                        className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold tabular-nums ${
-                          monthlyReport.momChangePct >= 0
-                            ? 'bg-[var(--tone-ok-bg,rgba(16,185,129,0.12))] dark:bg-[var(--tone-ok-bg,rgba(52,211,153,0.15))] text-[var(--tone-ok-fg,#047857)] dark:text-[var(--tone-ok-fg,#6ee7b7)]'
-                            : 'bg-[var(--tone-err-bg,rgba(244,63,94,0.12))] dark:bg-[var(--tone-err-bg,rgba(251,113,133,0.15))] text-[var(--tone-err-fg,#be123c)] dark:text-[var(--tone-err-fg,#fda4af)]'
-                        }`}
-                      >
-                        {monthlyReport.momChangePct >= 0 ? (
-                          <TrendingUp className="h-2.5 w-2.5" />
-                        ) : (
-                          <TrendingDown className="h-2.5 w-2.5" />
-                        )}
-                        <span>
-                          {monthlyReport.momChangePct >= 0 ? '+' : ''}
-                          {monthlyReport.momChangePct}% 环比
-                        </span>
-                      </span>
-                    )}
-                  </div>
-
-                  <div
-                    role="group"
-                    aria-label="切换听歌胶囊月份"
-                    className="inline-flex h-6 items-center gap-0.5 rounded-full border border-[var(--glass-border-strong)] bg-[var(--glass-bg-inset,rgba(22,34,62,0.042))] dark:bg-[var(--glass-bg-inset,rgba(255,255,255,0.048))] p-0.5 backdrop-blur-md"
-                  >
-                    <button
-                      type="button"
-                      disabled={!canPrevMonth}
-                      title="查看上一月听歌胶囊"
-                      onClick={() => {
-                        if (!canPrevMonth) return;
-                        setHoveredMonthlyDay(null);
-                        setSelectedYm(shiftYm(activeYm, -1));
-                        setMonthlyCapsuleOpen(true);
-                      }}
-                      className="btn-press inline-flex h-5 items-center gap-0.5 rounded-full px-1.5 text-[9.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-35"
-                    >
-                      <ChevronLeft className="h-2.5 w-2.5" />
-                      <span>上月</span>
-                    </button>
-                    {!isCurrentSelectedMonth && (
-                      <button
-                        type="button"
-                        title="回到当前月"
-                        onClick={() => {
-                          setHoveredMonthlyDay(null);
-                          setSelectedYm(currentYm);
-                        }}
-                        className="btn-press inline-flex h-5 items-center rounded-full px-1.5 font-mono text-[9.5px] font-semibold tabular-nums text-[var(--accent)] hover:bg-[var(--accent-soft)]"
-                      >
-                        本月
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      disabled={!canNextMonth}
-                      title="查看下一月听歌胶囊"
-                      onClick={() => {
-                        if (!canNextMonth) return;
-                        setHoveredMonthlyDay(null);
-                        setSelectedYm(shiftYm(activeYm, 1));
-                        setMonthlyCapsuleOpen(true);
-                      }}
-                      className="btn-press inline-flex h-5 items-center gap-0.5 rounded-full px-1.5 text-[9.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-35"
-                    >
-                      <span>下月</span>
-                      <ChevronRight className="h-2.5 w-2.5" />
-                    </button>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  aria-expanded={monthlyCapsuleOpen}
-                  onClick={() => setMonthlyCapsuleOpen((v) => !v)}
-                  className="btn-press group relative flex w-full items-center justify-between gap-3 text-left"
-                >
-                  <div className="min-w-0 flex-1">
-                    <h3 className="text-[14.5px] font-bold tracking-tight tabular-nums text-[var(--text-primary)]">
-                      {monthlyReport.year} 年 {monthlyReport.month} 月听歌胶囊
-                    </h3>
-                    <p className="mt-0.5 truncate text-[11px] tabular-nums text-[var(--text-secondary)]">
-                      {monthlyReport.totalListenMs > 0 ||
-                      monthlyReport.totalPlayCount > 0
-                        ? `${isCurrentSelectedMonth ? '本月已听' : '当月共听'} ${formatListeningDuration(monthlyReport.totalListenMs)} · 活跃 ${monthlyReport.activeDays}/${monthlyReport.daysInMonth} 天 · ${monthlyReport.uniqueSongCount} 首`
-                        : isCurrentSelectedMonth
-                          ? '本月按下播放键，开启你的月度音乐胶囊'
-                          : '该月暂未留下本机聆听记录，可切换上/下月回看'}
-                    </p>
-                  </div>
-
-                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--glass-border-strong)] bg-[var(--glass-bg-active)] text-[var(--text-primary)] shadow-sm">
-                    {monthlyCapsuleOpen ? (
-                      <ChevronUp className="h-4 w-4" />
-                    ) : (
-                      <ChevronDown className="h-4 w-4" />
-                    )}
-                  </span>
-                </button>
-              </div>
-
-              <AnimatePresence initial={false}>
-                {monthlyCapsuleOpen && (
-                  <motion.div
-                    key="monthly-capsule-detail"
-                    initial={
-                      prefersReducedMotion
-                        ? { opacity: 0 }
-                        : { opacity: 0, height: 0 }
-                    }
-                    animate={
-                      prefersReducedMotion
-                        ? { opacity: 1 }
-                        : { opacity: 1, height: 'auto' }
-                    }
-                    exit={
-                      prefersReducedMotion
-                        ? { opacity: 0 }
-                        : { opacity: 0, height: 0 }
-                    }
-                    transition={{
-                      duration: prefersReducedMotion ? 0.06 : 0.22,
-                      ease: EASE_OUT_CUBIC,
-                    }}
-                    className="overflow-hidden"
-                  >
-                    <div className="rounded-xl border border-[var(--glass-border)] bg-[var(--glass-bg-inset,rgba(22,34,62,0.042))] dark:bg-[var(--glass-bg-inset,rgba(255,255,255,0.048))] p-2.5 space-y-2">
-                      <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--text-tertiary)]">
-                        <span className="min-w-0 truncate tabular-nums">
-                          {hoveredMonthlyDay ? (
-                            <span className="font-mono text-[var(--text-primary)]">
-                              {hoveredMonthlyDay.dateKey.slice(5)} ·{' '}
-                              <span className="font-semibold text-[var(--accent)]">
-                                {hoveredMonthlyDay.listenMs > 0
-                                  ? formatListeningDuration(
-                                      hoveredMonthlyDay.listenMs
-                                    )
-                                  : '未听歌'}
-                              </span>
-                              {hoveredMonthlyDay.playCount > 0
-                                ? ` · ${hoveredMonthlyDay.playCount} 次 / ${hoveredMonthlyDay.uniqueSongCount} 首`
-                                : ''}
-                            </span>
-                          ) : (
-                            `${isCurrentSelectedMonth ? '本月' : `${monthlyReport.month}月`}每日聆听脉搏`
-                          )}
-                        </span>
-                        <span className="shrink-0 font-mono tabular-nums">
-                          {monthlyReport.peakDayKey
-                            ? `峰值 ${monthlyReport.peakDayKey.slice(5)} · ${formatListeningDuration(monthlyReport.peakDayListenMs)}`
-                            : '等待首曲点亮'}
-                        </span>
-                      </div>
-
-                      {monthlyReport.totalListenMs === 0 &&
-                      monthlyReport.totalPlayCount === 0 ? (
-                        <div className="relative overflow-hidden rounded-lg border border-dashed border-[var(--glass-border-strong)] bg-[var(--glass-bg)] px-3 py-2.5">
-                          <div
-                            aria-hidden="true"
-                            className="pointer-events-none absolute inset-x-3 top-1/2 -translate-y-1/2 border-t border-dashed border-[var(--accent)] opacity-25"
-                          />
-                          <div className="relative z-10 flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-1.5 text-[10.5px] text-[var(--text-secondary)]">
-                              <Sparkles className="h-3 w-3 shrink-0 text-[var(--accent)]" />
-                              <span className="truncate">
-                                {isCurrentSelectedMonth
-                                  ? '播放任意曲目满 3 秒，即可点亮本月第一道声波音轨'
-                                  : `${monthlyReport.year} 年 ${monthlyReport.month} 月暂无本机听歌足迹`}
-                              </span>
-                            </div>
-                            {isCurrentSelectedMonth && canPrevMonth ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setHoveredMonthlyDay(null);
-                                  setSelectedYm(shiftYm(activeYm, -1));
-                                }}
-                                className="btn-press inline-flex shrink-0 items-center gap-0.5 rounded-full border border-[var(--accent-border,var(--accent-glow))] bg-[var(--accent-soft)] px-2 py-0.5 text-[9.5px] font-semibold text-[var(--accent)]"
-                              >
-                                <ChevronLeft className="h-2.5 w-2.5" />
-                                <span>回看上月</span>
-                              </button>
-                            ) : !isCurrentSelectedMonth ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setHoveredMonthlyDay(null);
-                                  setSelectedYm(currentYm);
-                                }}
-                                className="btn-press inline-flex shrink-0 items-center rounded-full border border-[var(--glass-border-strong)] bg-[var(--glass-bg-active)] px-2 py-0.5 text-[9.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                              >
-                                回到本月
-                              </button>
-                            ) : null}
-                          </div>
-                        </div>
-                      ) : (
-                        <div
-                          className="flex h-9 items-end gap-[2px]"
-                          onMouseLeave={() => setHoveredMonthlyDay(null)}
-                        >
-                          {monthlyReport.dailySeries.map((pt) => {
-                            const hasListen =
-                              pt.listenMs > 0 || pt.playCount > 0;
-                            const scaleRatio = hasListen
-                              ? Math.max(0.14, pt.listenMs / maxMonthlyDayMs)
-                              : 0.055;
-                            const isPeak =
-                              pt.dateKey === monthlyReport.peakDayKey &&
-                              hasListen;
-                            const isHovered =
-                              hoveredMonthlyDay?.dateKey === pt.dateKey;
-                            return (
-                              <button
-                                key={pt.dateKey}
-                                type="button"
-                                aria-label={`${pt.dateKey}：${formatListeningDuration(pt.listenMs)}，${pt.playCount} 次播放`}
-                                onMouseEnter={() => setHoveredMonthlyDay(pt)}
-                                onFocus={() => setHoveredMonthlyDay(pt)}
-                                onBlur={() =>
-                                  setHoveredMonthlyDay((cur) =>
-                                    cur?.dateKey === pt.dateKey ? null : cur
-                                  )
-                                }
-                                className="flex h-full flex-1 items-end focus:outline-none"
-                              >
-                                <span
-                                  className={`h-full w-full origin-bottom will-change-transform ${
-                                    hasListen
-                                      ? 'rounded-t-[3px]'
-                                      : 'rounded-full'
-                                  }`}
-                                  style={{
-                                    transform: `scaleY(${scaleRatio})`,
-                                    transition: prefersReducedMotion
-                                      ? 'none'
-                                      : 'transform 220ms var(--ease-out), opacity 180ms var(--ease-out), box-shadow 180ms var(--ease-out)',
-                                    background:
-                                      (isHovered || isPeak) && hasListen
-                                        ? BAR_FILL_ACCENT
-                                        : isHovered
-                                          ? 'var(--accent)'
-                                          : hasListen
-                                            ? BAR_FILL_SECONDARY
-                                            : 'var(--progress-track)',
-                                    opacity: hasListen || isHovered ? 1 : 0.42,
-                                    boxShadow:
-                                      isHovered || isPeak
-                                        ? 'inset 0 1px 0 rgba(255, 255, 255, 0.44), 0 0 12px -1px var(--accent-glow)'
-                                        : hasListen
-                                          ? 'inset 0 1px 0 rgba(255, 255, 255, 0.36)'
-                                          : 'none',
-                                  }}
-                                />
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {monthlyReport.topSongs.length > 0 && (
-                        <div className="space-y-1 pt-1 border-t border-[var(--glass-border)]">
-                          <p className="text-[10px] font-medium text-[var(--text-secondary)]">
-                            {isCurrentSelectedMonth ? '本月' : '当月'}常听 Top 3
-                          </p>
-                          {monthlyReport.topSongs.slice(0, 3).map((song, idx) => (
-                            <button
-                              key={song.key}
-                              type="button"
-                              onClick={() => onPlaySong(song.songSnapshot)}
-                              className="btn-press flex w-full items-center gap-2 rounded-lg px-1.5 py-1 text-left hover:bg-[var(--glass-bg-hover)]"
-                            >
-                              <RankPositionBadge rank={idx + 1} compact />
-                              <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-[var(--text-primary)]">
-                                {song.title}
-                              </span>
-                              <span className="shrink-0 text-[10px] text-[var(--text-tertiary)] truncate max-w-[80px]">
-                                {song.artistText}
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </motion.div>
-          )}
-        </AnimatePresence>
-
-        {renderSyncPill()}
-      </div>
-
-      {/* ----------------------------------------------------------------- */}
-      {/* 2. Source Segmented Tabs + Refresh / Scrobble Toggle / Reset      */}
-      {/* ----------------------------------------------------------------- */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <section className="flex flex-col gap-4 rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-5">
+      {/* 1. Clean Single-Row Toolbar: Source Filter + Annual / Sync / Tools */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div
           role="tablist"
           aria-label="听歌档案数据源"
-          className="inline-flex h-7 items-center gap-0.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] p-0.5"
+          className="inline-flex h-8 items-center gap-0.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] p-0.5"
         >
           {SOURCE_TABS.map((tab) => {
             const active = sourceTab === tab.id;
@@ -1108,7 +624,7 @@ export const ListeningArchivePanel: React.FC<ListeningArchivePanelProps> = ({
                 role="tab"
                 aria-selected={active}
                 onClick={() => setSourceTab(tab.id)}
-                className={`btn-press relative inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium ${
+                className={`btn-press relative inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium ${
                   active
                     ? 'text-[var(--text-primary)]'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -1139,52 +655,83 @@ export const ListeningArchivePanel: React.FC<ListeningArchivePanelProps> = ({
           })}
         </div>
 
-        <div className="ml-auto flex items-center gap-1.5">
-          {/* NetEase Scrobble Quick Switch (28px concentric pill) */}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenAnnualReport}
+            className="btn-press inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--accent-border,var(--accent-glow))] bg-[var(--accent-soft)] px-3.5 text-[11.5px] font-semibold text-[var(--accent-ink,var(--text-primary))] hover:opacity-90"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span>2026 年度报告</span>
+          </button>
+
+          {cloudSyncBadge && onOpenCloudSyncSettings && (
+            <button
+              type="button"
+              onClick={onOpenCloudSyncSettings}
+              title={
+                cloudSyncBadge.configured
+                  ? '云同步已启用，点击管理同步设置'
+                  : '点击前往配置听歌档案云同步'
+              }
+              className="btn-press inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-3 text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]"
+            >
+              {cloudSyncBadge.syncing ? (
+                <RefreshCw className="h-3 w-3 animate-spin text-[var(--accent)]" />
+              ) : cloudSyncBadge.configured ? (
+                <Cloud className="h-3.5 w-3.5 text-[var(--tone-ok-fg,#047857)] dark:text-[var(--tone-ok-fg,#6ee7b7)]" />
+              ) : (
+                <CloudOff className="h-3.5 w-3.5 text-[var(--text-tertiary)]" />
+              )}
+              <span>
+                {cloudSyncBadge.syncing
+                  ? '同步中'
+                  : cloudSyncBadge.configured
+                    ? '云同步'
+                    : '配置云同步'}
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             role="switch"
             aria-checked={neteaseScrobbleEnabled}
             title="播放网易云歌曲时同步上报听歌记录"
             onClick={toggleNeteaseScrobbleEnabled}
-            className={`btn-press inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[10.5px] font-medium ${
+            className={`btn-press inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium ${
               neteaseScrobbleEnabled
                 ? 'border-[var(--tone-err-border,rgba(225,29,72,0.28))] dark:border-[var(--tone-err-border,rgba(251,113,133,0.32))] bg-[var(--tone-err-bg,rgba(244,63,94,0.10))] dark:bg-[var(--tone-err-bg,rgba(251,113,133,0.12))] text-[var(--tone-err-fg,#be123c)] dark:text-[var(--tone-err-fg,#fda4af)]'
-                : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-tertiary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]'
+                : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-tertiary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]'
             }`}
           >
             <Radio className="h-3 w-3 shrink-0" />
-            <span className="whitespace-nowrap">云村打卡</span>
-            <span className="text-[9.5px] opacity-85">
-              {neteaseScrobbleEnabled ? '开' : '关'}
-            </span>
+            <span>打卡{neteaseScrobbleEnabled ? '开' : '关'}</span>
           </button>
 
-          {/* Refresh Cloud Archive (28px concentric circle) */}
           <button
             type="button"
             disabled={cloudLoading}
-            title="刷新网易云与 QQ 音乐官方档案"
+            title="刷新双平台官方档案"
             onClick={() => void refreshCloudArchive()}
-            className="btn-press btn-press-icon inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+            className="btn-press btn-press-icon inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${cloudLoading ? 'animate-spin text-[var(--accent)]' : ''}`}
             />
           </button>
 
-          {/* Reset Local Records (28px concentric pill with smooth width transition) */}
           <button
             type="button"
             onClick={handleResetClick}
             title="清空本机实记统计数据"
-            className={`btn-press inline-flex h-7 shrink-0 items-center justify-center gap-1 overflow-hidden rounded-full border text-[10.5px] transition-[padding,background-color,border-color,color] duration-200 ${
+            className={`btn-press inline-flex h-8 shrink-0 items-center justify-center gap-1 overflow-hidden rounded-full border text-[11px] transition-[padding,background-color,border-color,color] duration-200 ${
               confirmReset
-                ? 'border-[var(--tone-err-border,rgba(225,29,72,0.32))] dark:border-[var(--tone-err-border,rgba(251,113,133,0.34))] bg-[var(--tone-err-bg,rgba(244,63,94,0.14))] dark:bg-[var(--tone-err-bg,rgba(251,113,133,0.20))] px-2.5 font-medium text-[var(--tone-err-fg,#be123c)] dark:text-[var(--tone-err-fg,#fda4af)]'
-                : 'w-7 border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-tertiary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
+                ? 'border-[var(--tone-err-border,rgba(225,29,72,0.32))] dark:border-[var(--tone-err-border,rgba(251,113,133,0.34))] bg-[var(--tone-err-bg,rgba(244,63,94,0.14))] dark:bg-[var(--tone-err-bg,rgba(251,113,133,0.20))] px-3 font-medium text-[var(--tone-err-fg,#be123c)] dark:text-[var(--tone-err-fg,#fda4af)]'
+                : 'w-8 border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-tertiary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
             }`}
           >
-            <Trash2 className="h-3 w-3 shrink-0" />
+            <Trash2 className="h-3.5 w-3.5 shrink-0" />
             {confirmReset && (
               <span className="whitespace-nowrap">确认清空</span>
             )}
@@ -1193,18 +740,14 @@ export const ListeningArchivePanel: React.FC<ListeningArchivePanelProps> = ({
       </div>
 
       {cloudError && (
-        <div className="rounded-xl border border-[var(--tone-warn-border,rgba(217,119,6,0.30))] dark:border-[var(--tone-warn-border,rgba(251,191,36,0.30))] bg-[var(--tone-warn-bg,rgba(245,158,11,0.11))] dark:bg-[var(--tone-warn-bg,rgba(251,191,36,0.12))] px-3 py-1.5 text-[10.5px] text-[var(--tone-warn-fg,#b45309)] dark:text-[var(--tone-warn-fg,#fcd34d)]">
+        <div className="rounded-xl border border-[var(--tone-warn-border,rgba(217,119,6,0.30))] dark:border-[var(--tone-warn-border,rgba(251,191,36,0.30))] bg-[var(--tone-warn-bg,rgba(245,158,11,0.11))] dark:bg-[var(--tone-warn-bg,rgba(251,191,36,0.12))] px-3 py-1.5 text-[11px] text-[var(--tone-warn-fg,#b45309)] dark:text-[var(--tone-warn-fg,#fcd34d)]">
           {cloudError}
         </div>
       )}
 
-      {/* ----------------------------------------------------------------- */}
-      {/* 3. Animated 4-Source Tab Views                                    */}
-      {/* ----------------------------------------------------------------- */}
+      {/* 2. Animated 4-Source Tab Views */}
       <AnimatePresence mode="wait" initial={false}>
-        {/* =============================================================== */}
-        {/* VIEW A · 综合视图（KPI + GitHub 热力图 + 双平台 + Top 曲目/歌手） */}
-        {/* =============================================================== */}
+        {/* VIEW A · 综合视图（简洁三指标 + 左热力图与双平台 / 右常听榜） */}
         {sourceTab === 'all' && (
           <motion.div
             key="archive-view-all"
@@ -1215,95 +758,195 @@ export const ListeningArchivePanel: React.FC<ListeningArchivePanelProps> = ({
               duration: prefersReducedMotion ? 0.06 : 0.18,
               ease: EASE_OUT_CUBIC,
             }}
-            className="space-y-3"
+            className="space-y-4"
           >
-            {/* 3 Compact KPI Cards */}
-            <div className="grid grid-cols-3 gap-2">
-              <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-2.5 shadow-[shadow:var(--glass-highlight)]">
-                <div className="flex items-center justify-between gap-1">
-                  <p className="text-[10px] text-[var(--text-tertiary)]">今日实记</p>
-                  <span className="font-mono text-[9px] tabular-nums text-[var(--text-muted)]">
+            {/* 3 Spacious, Instant-Read Core Metric Cards */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-4 py-3.5">
+                <div className="flex items-center justify-between text-[11.5px] text-[var(--text-tertiary)]">
+                  <span>今日听歌</span>
+                  <span className="font-mono text-[10.5px] tabular-nums">
                     {stats.todayKey.slice(5)}
                   </span>
                 </div>
-                <p className="mt-1 truncate text-[15.5px] font-bold tracking-tight tabular-nums text-[var(--text-primary)]">
+                <p className="mt-1.5 text-[22px] font-bold tracking-tight tabular-nums text-[var(--text-primary)]">
                   {formatListeningDuration(stats.todayListenMs)}
                 </p>
-                <p className="text-[9.5px] tabular-nums text-[var(--text-tertiary)]">
-                  {stats.todayPlayCount} 次 · {stats.todayUniqueSongCount} 首
+                <p className="mt-0.5 text-[11px] tabular-nums text-[var(--text-tertiary)]">
+                  播放 {stats.todayPlayCount} 次 · {stats.todayUniqueSongCount} 首曲目
                 </p>
               </div>
 
-              <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-2.5 shadow-[shadow:var(--glass-highlight)]">
-                <div className="flex items-center justify-between gap-1">
-                  <p className="text-[10px] text-[var(--text-tertiary)]">全设备累计</p>
-                  <span className="inline-flex items-center gap-0.5 text-[9px] tabular-nums text-[var(--text-tertiary)]">
-                    <Laptop className="h-2.5 w-2.5" />
-                    {stats.deviceCount}
+              <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-4 py-3.5">
+                <div className="flex items-center justify-between text-[11.5px] text-[var(--text-tertiary)]">
+                  <span>累计听歌</span>
+                  <span className="inline-flex items-center gap-1 text-[10.5px] tabular-nums">
+                    <Laptop className="h-3 w-3" />
+                    {stats.deviceCount} 台设备
                   </span>
                 </div>
-                <p className="mt-1 truncate text-[15.5px] font-bold tracking-tight tabular-nums text-[var(--text-primary)]">
+                <p className="mt-1.5 text-[22px] font-bold tracking-tight tabular-nums text-[var(--text-primary)]">
                   {formatListeningDuration(stats.totalListenMs)}
                 </p>
-                <p className="text-[9.5px] tabular-nums text-[var(--text-tertiary)]">
-                  累计 {stats.totalPlayCount} 次
+                <p className="mt-0.5 text-[11px] tabular-nums text-[var(--text-tertiary)]">
+                  共 {stats.totalPlayCount} 次 · 2026 年活跃 {stats.yearly2026Summary.activeDays} 天
                 </p>
               </div>
 
-              <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-2.5 shadow-[shadow:var(--glass-highlight)]">
-                <div className="flex items-center justify-between gap-1">
-                  <p className="text-[10px] text-[var(--text-tertiary)]">2026 年度</p>
-                  <SourceTag label="实记" tone="accent" />
+              <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-4 py-3.5">
+                <div className="flex items-center justify-between text-[11.5px] text-[var(--text-tertiary)]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Flame className="h-3.5 w-3.5 text-[var(--tone-warn-fg,#d97706)] dark:text-[var(--tone-warn-fg,#fbbf24)]" />
+                    <span>连续收听</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setMonthlyCapsuleOpen((v) => !v)}
+                    className="btn-press inline-flex items-center gap-0.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    <Calendar className="h-2.5 w-2.5" />
+                    <span>{monthlyCapsuleOpen ? '收起月报' : '本月简报'}</span>
+                  </button>
                 </div>
-                <p className="mt-1 truncate text-[15.5px] font-bold tracking-tight tabular-nums text-[var(--text-primary)]">
-                  {formatListeningDuration(stats.yearly2026Summary.totalListenMs)}
+                <p className="mt-1.5 text-[22px] font-bold tracking-tight tabular-nums text-[var(--text-primary)]">
+                  {streak.currentStreakDays}
+                  <span className="ml-1 text-[13px] font-medium text-[var(--text-secondary)]">
+                    天
+                  </span>
                 </p>
-                <p className="text-[9.5px] tabular-nums text-[var(--text-tertiary)]">
-                  活跃 {stats.yearly2026Summary.activeDays} 天
+                <p className="mt-0.5 text-[11px] tabular-nums text-[var(--text-tertiary)]">
+                  历史最长 {streak.longestStreakDays} 天 · 本月 {formatListeningDuration(monthlyReport.totalListenMs)}
                 </p>
               </div>
             </div>
 
-            {/* Collapsible GitHub-Style 12-Week Listening Heatmap + Streak Badge */}
-            <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-3">
-              <div className="flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  aria-expanded={heatmapOpen}
-                  onClick={() => setHeatmapOpen((v) => !v)}
-                  className="flex min-w-0 items-center gap-1.5 text-left"
+            {/* Optional Expandable Monthly Brief Drawer */}
+            <AnimatePresence initial={false}>
+              {monthlyCapsuleOpen && (
+                <motion.div
+                  key="monthly-brief-drawer"
+                  initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                  animate={{ opacity: 1, height: 'auto' }}
+                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                  transition={{
+                    duration: prefersReducedMotion ? 0.08 : 0.2,
+                    ease: EASE_OUT_CUBIC,
+                  }}
+                  className="overflow-hidden"
                 >
-                  <Flame className="h-3.5 w-3.5 shrink-0 text-[var(--tone-warn-fg,#d97706)] dark:text-[var(--tone-warn-fg,#fbbf24)]" />
-                  <span className="truncate text-[11.5px] font-semibold text-[var(--text-primary)]">
-                    听歌足迹热力图
-                  </span>
-                  <span className="rounded-full border border-[var(--tone-warn-border,rgba(217,119,6,0.30))] dark:border-[var(--tone-warn-border,rgba(251,191,36,0.32))] bg-[var(--tone-warn-bg,rgba(245,158,11,0.11))] dark:bg-[var(--tone-warn-bg,rgba(251,191,36,0.12))] px-1.5 py-[1px] font-mono text-[9.5px] font-semibold tabular-nums text-[var(--tone-warn-fg,#b45309)] dark:text-[var(--tone-warn-fg,#fcd34d)]">
-                    连听 {streak.currentStreakDays} 天
-                  </span>
-                  {streak.longestStreakDays > streak.currentStreakDays && (
-                    <span className="hidden sm:inline font-mono text-[9.5px] tabular-nums text-[var(--text-tertiary)]">
-                      最长 {streak.longestStreakDays} 天
-                    </span>
-                  )}
-                </button>
+                  <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                          {monthlyReport.ym} 月度听歌简报
+                        </span>
+                        {monthlyReport.momChangePct !== null && (
+                          <span className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] px-2 py-0.5 text-[10.5px] font-medium tabular-nums text-[var(--text-secondary)]">
+                            环比 {monthlyReport.momChangePct >= 0 ? '+' : ''}
+                            {monthlyReport.momChangePct}%
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={!canPrevMonth}
+                          onClick={() => {
+                            if (!canPrevMonth) return;
+                            setSelectedYm(shiftYm(activeYm, -1));
+                          }}
+                          className="btn-press inline-flex items-center gap-0.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                        >
+                          <ChevronLeft className="h-3 w-3" />
+                          <span>上月</span>
+                        </button>
+                        {!isCurrentSelectedMonth && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedYm(currentYm);
+                            }}
+                            className="btn-press rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-ink)]"
+                          >
+                            本月
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={!canNextMonth}
+                          onClick={() => {
+                            if (!canNextMonth) return;
+                            setSelectedYm(shiftYm(activeYm, 1));
+                          }}
+                          className="btn-press inline-flex items-center gap-0.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                        >
+                          <span>下月</span>
+                          <ChevronRight className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
 
-                <button
-                  type="button"
-                  aria-label={heatmapOpen ? '收起听歌热力图' : '展开听歌热力图'}
-                  onClick={() => setHeatmapOpen((v) => !v)}
-                  className="btn-press inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[10px] text-[var(--text-tertiary)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <span>{heatmapOpen ? '收起' : '展开'}</span>
-                  <ChevronDown
-                    className={`h-3 w-3 transition-transform duration-200 ${
-                      heatmapOpen ? 'rotate-180' : ''
-                    }`}
-                  />
-                </button>
-              </div>
+                    <div className="grid grid-cols-3 gap-2.5 text-[11.5px]">
+                      <div className="rounded-xl bg-[var(--glass-bg)] px-3 py-2">
+                        <p className="text-[10.5px] text-[var(--text-tertiary)]">当月时长</p>
+                        <p className="mt-0.5 font-semibold tabular-nums text-[var(--text-primary)]">
+                          {formatListeningDuration(monthlyReport.totalListenMs)}
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-[var(--glass-bg)] px-3 py-2">
+                        <p className="text-[10.5px] text-[var(--text-tertiary)]">活跃天数</p>
+                        <p className="mt-0.5 font-semibold tabular-nums text-[var(--text-primary)]">
+                          {monthlyReport.activeDays} 天 · {monthlyReport.totalPlayCount} 次
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-[var(--glass-bg)] px-3 py-2">
+                        <p className="text-[10.5px] text-[var(--text-tertiary)]">听歌峰值日</p>
+                        <p className="mt-0.5 font-semibold tabular-nums text-[var(--text-primary)]">
+                          {monthlyReport.peakDayKey
+                            ? `${monthlyReport.peakDayKey.slice(5)} (${formatListeningDuration(monthlyReport.peakDayListenMs)})`
+                            : '暂无'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
 
-              <AnimatePresence initial={false}>
-                {heatmapOpen && (
+            {/* Full-Width Balanced Two-Column Dashboard */}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.06fr_1fr] items-start">
+              {/* Left Column: 12-Week Listening Heatmap + Dual-Platform Official Summary */}
+              <div className="space-y-4">
+                <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      aria-expanded={heatmapOpen}
+                      onClick={() => setHeatmapOpen((v) => !v)}
+                      className="flex min-w-0 items-center gap-1.5 text-left"
+                    >
+                      <span className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                        近 12 周听歌足迹
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label={heatmapOpen ? '收起听歌热力图' : '展开听歌热力图'}
+                      onClick={() => setHeatmapOpen((v) => !v)}
+                      className="btn-press inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] text-[var(--text-tertiary)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <span>{heatmapOpen ? '收起' : '展开'}</span>
+                      <ChevronDown
+                        className={`h-3 w-3 transition-transform duration-200 ${
+                          heatmapOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  <AnimatePresence initial={false}>
+                    {heatmapOpen && (
                   <motion.div
                     key="archive-heatmap-body"
                     initial={
@@ -1607,10 +1250,10 @@ export const ListeningArchivePanel: React.FC<ListeningArchivePanelProps> = ({
               </AnimatePresence>
             </div>
 
-            {/* Official Dual-Platform Summary Duo */}
-            <div className="grid grid-cols-2 gap-2">
+            {/* Official Dual-Platform Summary Duo (Bottom of Left Column) */}
+            <div className="grid grid-cols-2 gap-3">
               {/* NetEase Official Card */}
-              <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-2.5">
+              <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] p-3.5">
                 <div className="flex items-center justify-between gap-1">
                   <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--text-primary)]">
                     <PlatformGlyph
@@ -1658,7 +1301,7 @@ export const ListeningArchivePanel: React.FC<ListeningArchivePanelProps> = ({
               </div>
 
               {/* QQ Music Official Card */}
-              <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-2.5">
+              <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] p-3.5">
                 <div className="flex items-center justify-between gap-1">
                   <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--text-primary)]">
                     <PlatformGlyph
@@ -1711,9 +1354,12 @@ export const ListeningArchivePanel: React.FC<ListeningArchivePanelProps> = ({
                 )}
               </div>
             </div>
+              </div>
 
+              {/* Right Column: Top Songs + Top Artists */}
+              <div className="space-y-4 rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] p-4">
             {/* Combined Top Songs (expandable Top 5 -> Top 10) */}
-            <div className="space-y-1.5">
+            <div className="space-y-2">
               <div className="flex items-center justify-between text-[11.5px] font-medium text-[var(--text-secondary)]">
                 <span className="inline-flex items-center gap-1.5 tabular-nums">
                   <Music2 className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -1881,6 +1527,8 @@ export const ListeningArchivePanel: React.FC<ListeningArchivePanelProps> = ({
                   })}
                 </div>
               )}
+            </div>
+              </div>
             </div>
           </motion.div>
         )}

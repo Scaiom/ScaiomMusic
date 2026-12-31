@@ -12,6 +12,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Cloud,
   Columns2,
   Compass,
   Eye,
@@ -21,6 +22,7 @@ import {
   Headphones,
   Heart,
   Home,
+  Image as ImageIcon,
   Info,
   Library,
   Maximize2,
@@ -96,18 +98,19 @@ import type {
 
 type SettingsSectionId =
   | 'accounts'
-  | 'quality'
   | 'visual'
-  | 'window'
-  | 'amll'
-  | 'cloudsync'
   | 'wallpaper'
+  | 'window'
+  | 'sync'
   | 'about';
 
 interface SettingsSectionMeta {
   id: SettingsSectionId;
   domId: string;
+  group: '常规' | '桌面与数据';
   label: string;
+  desc: string;
+  icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
   keywords: string;
 }
 
@@ -115,54 +118,76 @@ const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
   {
     id: 'accounts',
     domId: 'settings-sec-accounts',
-    label: '账号与源',
-    keywords: '账号 qq 网易云 登录 扫码 cookie vip 绿钻 黑胶 默认音乐源 双平台 同开 退出 刷新',
-  },
-  {
-    id: 'quality',
-    domId: 'settings-sec-quality',
-    label: '优先音质',
-    keywords: '音质 音频 sq flac 无损 hq 320k 标准 128k 输出',
+    group: '常规',
+    label: '账号与音质',
+    desc: '双平台登录、同开与优先音质',
+    icon: Headphones,
+    keywords:
+      '账号 qq 网易云 登录 扫码 cookie vip 绿钻 黑胶 默认音乐源 双平台 同开 退出 刷新 音质 音频 sq flac 无损 hq 320k 标准 128k 输出',
   },
   {
     id: 'visual',
     domId: 'settings-sec-visual',
-    label: '视觉与歌词',
+    group: '常规',
+    label: '外观与歌词',
+    desc: '深浅主题、舞台样式与字体动效',
+    icon: Sparkles,
     keywords:
       '视觉 歌词 布局 样式 动画 字体 字号 深色 浅色 外观 主题 背景 流光 律动 节拍 呼吸 音频律动 模糊 景深 虚化 减弱动画 翻译 双语 罗马音 过滤 explicit clean 重置',
   },
   {
-    id: 'window',
-    domId: 'settings-sec-window',
-    label: '窗口与导航',
-    keywords: '窗口 关闭 托盘 退出 侧边栏 导航 排序 拖拽 隐藏 显示 首页 发现 曲库 搜索 我喜欢',
-  },
-  {
-    id: 'amll',
-    domId: 'settings-sec-amll',
-    label: 'AMLL 歌词库',
-    keywords: 'amll 歌词 索引 离线 缓存 ttml 断点续传 重试 清理 目录 镜像',
-  },
-  {
-    id: 'cloudsync',
-    domId: 'settings-sec-cloudsync',
-    label: '云端同步',
-    keywords: '云同步 档案 同步 rest api webdav 坚果云 nextcloud alist 测速 延迟 设备桶 备份 导入 导出 crdt 日志',
-  },
-  {
     id: 'wallpaper',
     domId: 'settings-sec-wallpaper',
+    group: '常规',
     label: '个性壁纸',
-    keywords: '壁纸 自定义 图片 封面 渐变 叠加 背景',
+    desc: '自定义底图与专辑流光混合',
+    icon: ImageIcon,
+    keywords: '壁纸 自定义 图片 封面 渐变 叠加 背景 预览 历史',
+  },
+  {
+    id: 'window',
+    domId: 'settings-sec-window',
+    group: '桌面与数据',
+    label: '窗口与导航',
+    desc: '关闭托盘行为与侧栏按钮排序',
+    icon: PanelLeft,
+    keywords:
+      '窗口 关闭 托盘 退出 侧边栏 导航 排序 拖拽 隐藏 显示 首页 发现 曲库 搜索 我喜欢',
+  },
+  {
+    id: 'sync',
+    domId: 'settings-sec-sync',
+    group: '桌面与数据',
+    label: '歌词库与云同步',
+    desc: 'AMLL 离线词库与听歌档案同步',
+    icon: Cloud,
+    keywords:
+      'amll 歌词 索引 离线 缓存 ttml 断点续传 重试 清理 目录 镜像 云同步 档案 同步 rest api webdav 坚果云 nextcloud alist 测速 延迟 设备桶 备份 导入 导出 crdt 日志',
   },
   {
     id: 'about',
     domId: 'settings-sec-about',
-    label: '关于',
+    group: '桌面与数据',
+    label: '关于与隐私',
+    desc: '版本架构、本地存储与快捷提示',
+    icon: Info,
     keywords:
       '关于 版本 架构 scaiommusic tauri rust streaming proxy dual-platform amll 本地 隐私 存储 快捷键 ctrl+k 帮助',
   },
 ];
+
+const VALID_SETTINGS_SECTION_IDS = new Set<SettingsSectionId>(
+  SETTINGS_SECTIONS.map((s) => s.id)
+);
+
+function normalizeSettingsSectionId(raw?: string | null): SettingsSectionId {
+  if (!raw) return 'accounts';
+  if (raw === 'quality') return 'accounts';
+  if (raw === 'amll' || raw === 'cloudsync') return 'sync';
+  return VALID_SETTINGS_SECTION_IDS.has(raw as SettingsSectionId)
+    ? (raw as SettingsSectionId)
+    : 'accounts';
+}
 
 const INITIAL_FONT_VISIBLE_COUNT = 72;
 const FONT_LOAD_STEP = 96;
@@ -399,13 +424,7 @@ export function SettingsPage() {
   const pillTransition = getPillTransition(prefersReducedMotion);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const topRailScrollRef = useRef<HTMLDivElement | null>(null);
-  const topAnchorBtnRefs = useRef<
-    Partial<Record<SettingsSectionId, HTMLButtonElement | null>>
-  >({});
-  const programmaticScrollUntilRef = useRef<number>(0);
 
-  const [activeAnchor, setActiveAnchor] = useState<SettingsSectionId>('accounts');
   const [settingsQuery, setSettingsQuery] = useState('');
   const [visualUndoToast, setVisualUndoToast] = useState<{
     id: number;
@@ -454,21 +473,35 @@ export function SettingsPage() {
   const initialNavRef = useRef<{
     entryId: string;
     fontFilter?: string;
+    section?: SettingsSectionId;
   } | null>(null);
   if (initialNavRef.current === null) {
     const entry = getCurrentNavEntry();
     const vs =
       entry.page === 'settings'
-        ? (entry.viewState as { fontFilter?: string } | undefined)
+        ? (entry.viewState as { fontFilter?: string; section?: string } | undefined)
         : undefined;
+    const pendingWinSec =
+      typeof window !== 'undefined'
+        ? (window as unknown as { __scaiomPendingSettingsSection?: string })
+            .__scaiomPendingSettingsSection
+        : undefined;
+    if (pendingWinSec && typeof window !== 'undefined') {
+      delete (window as unknown as { __scaiomPendingSettingsSection?: string })
+        .__scaiomPendingSettingsSection;
+    }
     initialNavRef.current = {
       entryId: entry.entryId,
       fontFilter: typeof vs?.fontFilter === 'string' ? vs.fontFilter : '',
+      section: normalizeSettingsSectionId(pendingWinSec ?? vs?.section),
     };
   }
   const navEntryIdRef = useRef<string>(initialNavRef.current.entryId);
   const patchNavEntryById = usePlayerStore((s) => s.patchNavEntryById);
 
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>(
+    () => initialNavRef.current?.section ?? 'accounts'
+  );
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const [fontFilter, setFontFilter] = useState(
     () => initialNavRef.current?.fontFilter ?? ''
@@ -484,9 +517,34 @@ export function SettingsPage() {
 
   useEffect(() => {
     patchNavEntryById(navEntryIdRef.current, {
-      viewState: { fontFilter },
+      viewState: { fontFilter, section: activeSection },
     });
-  }, [fontFilter, patchNavEntryById]);
+  }, [fontFilter, activeSection, patchNavEntryById]);
+
+  // Listen for external cross-page jumps into a specific settings tab (e.g. Cloud Sync from Studio)
+  useEffect(() => {
+    const onSelectSection = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ section?: string; focusElementId?: string }>).detail;
+      if (!detail?.section) return;
+      const target = normalizeSettingsSectionId(detail.section);
+      setSettingsQuery('');
+      setActiveSection(target);
+      if (detail.focusElementId) {
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            const el = document.getElementById(detail.focusElementId!);
+            if (el) {
+              el.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth', block: 'start' });
+            }
+          });
+        });
+      }
+    };
+    window.addEventListener('scaiom:settings-section', onSelectSection);
+    return () => {
+      window.removeEventListener('scaiom:settings-section', onSelectSection);
+    };
+  }, [prefersReducedMotion]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -583,138 +641,52 @@ export function SettingsPage() {
     return out;
   }, [settingsQuery]);
 
+  const hasSearchQuery = settingsQuery.trim().length > 0;
+  const noMatches = hasSearchQuery && matchedSectionSet.size === 0;
+
   const showSection = useCallback(
-    (id: SettingsSectionId) => matchedSectionSet.has(id),
-    [matchedSectionSet]
+    (id: SettingsSectionId) =>
+      hasSearchQuery ? matchedSectionSet.has(id) : activeSection === id,
+    [activeSection, hasSearchQuery, matchedSectionSet]
   );
 
-  // Automatically sync active anchor to first matched section when current section is filtered out by search
-  useEffect(() => {
-    if (!settingsQuery.trim()) return;
-    if (matchedSectionSet.size > 0 && !matchedSectionSet.has(activeAnchor)) {
-      const firstMatched = SETTINGS_SECTIONS.find((sec) =>
-        matchedSectionSet.has(sec.id)
-      );
-      if (firstMatched) {
-        setActiveAnchor(firstMatched.id);
-      }
-    }
-  }, [activeAnchor, matchedSectionSet, settingsQuery]);
-
-  // Keep active top capsule horizontally centered inside the scrollable rail without vertical scroll side-effects
-  useEffect(() => {
-    const rail = topRailScrollRef.current;
-    const btn = topAnchorBtnRefs.current[activeAnchor];
-    if (!rail || !btn) return;
-    const targetLeft = Math.max(
-      0,
-      btn.offsetLeft - (rail.clientWidth - btn.offsetWidth) / 2
-    );
-    rail.scrollTo({
-      left: targetLeft,
-      behavior: prefersReducedMotion ? 'auto' : 'smooth',
-    });
-  }, [activeAnchor, prefersReducedMotion]);
-
-  const scrollToSection = useCallback(
-    (sec: SettingsSectionMeta) => {
-      programmaticScrollUntilRef.current = performance.now() + 480;
-      setActiveAnchor(sec.id);
-      if (settingsQuery.trim() && !matchedSectionSet.has(sec.id)) {
+  const selectSection = useCallback(
+    (id: SettingsSectionId) => {
+      setActiveSection(id);
+      if (hasSearchQuery) {
         setSettingsQuery('');
       }
-      window.requestAnimationFrame(() => {
-        const el = document.getElementById(sec.domId);
-        if (el) {
-          el.scrollIntoView({
-            behavior: prefersReducedMotion ? 'auto' : 'smooth',
-            block: 'start',
-          });
-        }
-      });
+      const scrollRoot = containerRef.current?.closest('main');
+      if (scrollRoot) {
+        scrollRoot.scrollTo({
+          top: 0,
+          behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        });
+      }
     },
-    [matchedSectionSet, prefersReducedMotion, settingsQuery]
+    [hasSearchQuery, prefersReducedMotion]
   );
 
-  // Deterministic scanline scroll sync bound directly to App's `<main class="overflow-y-auto">` scroll container
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const scrollRoot = containerRef.current?.closest('main') ?? null;
-    let rafId: number | null = null;
+  const activeSectionMeta = useMemo(
+    () =>
+      SETTINGS_SECTIONS.find((s) => s.id === activeSection) ??
+      SETTINGS_SECTIONS[0],
+    [activeSection]
+  );
 
-    const computeActiveSection = () => {
-      rafId = null;
-      if (performance.now() < programmaticScrollUntilRef.current) {
-        return;
-      }
-
-      const visibleSections = SETTINGS_SECTIONS.filter((sec) =>
-        matchedSectionSet.has(sec.id)
-      )
-        .map((sec) => ({
-          id: sec.id,
-          el: document.getElementById(sec.domId),
-        }))
-        .filter((x): x is { id: SettingsSectionId; el: HTMLElement } =>
-          Boolean(x.el)
-        );
-
-      if (visibleSections.length === 0) return;
-
-      // Bottom-reached lock: deterministically highlight the last visible section when scrolled to page bottom
-      const isAtBottom = scrollRoot
-        ? scrollRoot.scrollTop > 24 &&
-          scrollRoot.scrollHeight -
-            (scrollRoot.scrollTop + scrollRoot.clientHeight) <=
-            36
-        : window.scrollY > 24 &&
-          document.documentElement.scrollHeight -
-            (window.scrollY + window.innerHeight) <=
-            36;
-
-      if (isAtBottom) {
-        const lastId = visibleSections[visibleSections.length - 1].id;
-        setActiveAnchor((prev) => (prev === lastId ? prev : lastId));
-        return;
-      }
-
-      // Top reading baseline scanline (`main.top + 128px`) so tall 1100px+ sections never lose highlight to short neighbors
-      const rootTop = scrollRoot
-        ? scrollRoot.getBoundingClientRect().top
-        : 0;
-      const scanLineY = rootTop + 128;
-
-      let chosenId = visibleSections[0].id;
-      for (const item of visibleSections) {
-        if (item.el.getBoundingClientRect().top <= scanLineY) {
-          chosenId = item.id;
-        } else {
-          break;
-        }
-      }
-
-      setActiveAnchor((prev) => (prev === chosenId ? prev : chosenId));
-    };
-
-    const scheduleScan = () => {
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(computeActiveSection);
-    };
-
-    computeActiveSection();
-
-    const target: EventTarget = scrollRoot ?? window;
-    target.addEventListener('scroll', scheduleScan, { passive: true });
-    window.addEventListener('resize', scheduleScan, { passive: true });
-
-    return () => {
-      if (rafId !== null) {
-        window.cancelAnimationFrame(rafId);
-      }
-      target.removeEventListener('scroll', scheduleScan);
-      window.removeEventListener('resize', scheduleScan);
-    };
-  }, [matchedSectionSet]);
+  const groupedSections = useMemo(
+    () => [
+      {
+        title: '常规',
+        items: SETTINGS_SECTIONS.filter((s) => s.group === '常规'),
+      },
+      {
+        title: '桌面与数据',
+        items: SETTINGS_SECTIONS.filter((s) => s.group === '桌面与数据'),
+      },
+    ],
+    []
+  );
 
   const handleResetVisuals = () => {
     const prevSnapshot: VisualPrefsSnapshot = {
@@ -815,72 +787,26 @@ export function SettingsPage() {
     },
   ];
 
-  const hasSearchQuery = settingsQuery.trim().length > 0;
-  const noMatches = hasSearchQuery && matchedSectionSet.size === 0;
-
   return (
     <div
       ref={containerRef}
-      className="w-full max-w-[min(95%,1680px)] mx-auto px-6 md:px-10 2xl:px-12 pt-3 pb-28 space-y-6"
+      className="w-full max-w-[min(94%,1440px)] mx-auto px-5 md:px-9 pt-3 pb-28 space-y-5"
     >
-      {/* Header */}
-      <header className="space-y-1">
-        <div className="flex items-center gap-2 text-xs font-medium tracking-[0.14em] uppercase text-[var(--text-tertiary)]">
-          <Sliders className="w-3.5 h-3.5 text-[var(--accent)]" />
-          <span>PREFERENCES</span>
-        </div>
-        <h1 className="text-[32px] font-semibold tracking-[-0.025em] text-[var(--text-primary)]">
-          偏好设置
-        </h1>
-      </header>
-
-      {/* Sticky Section Anchor Rail + Quick Settings Search */}
-      <nav
-        aria-label="设置分区快捷导航与搜索"
-        className="sticky top-[calc(var(--main-sticky-top,0px)+8px)] z-30 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[var(--glass-border-strong)] bg-[var(--glass-popover-bg,var(--glass-bg-strong))] px-3 py-2 backdrop-blur-xl shadow-[shadow:var(--glass-shadow-float,var(--glass-shadow))]"
-      >
-        <div
-          ref={topRailScrollRef}
-          className="flex items-center gap-1 overflow-x-auto no-scrollbar py-0.5 max-w-full"
-        >
-          {SETTINGS_SECTIONS.map((sec) => {
-            const active = activeAnchor === sec.id;
-            const dimmed = hasSearchQuery && !matchedSectionSet.has(sec.id);
-            return (
-              <button
-                key={sec.id}
-                ref={(el) => {
-                  topAnchorBtnRefs.current[sec.id] = el;
-                }}
-                type="button"
-                onClick={() => scrollToSection(sec)}
-                className={`btn-press relative shrink-0 rounded-full px-3 py-1 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
-                  active
-                    ? 'text-[var(--text-primary)]'
-                    : dimmed
-                      ? 'text-[var(--text-muted)] opacity-50 hover:opacity-85'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {active && (
-                  <motion.span
-                    layoutId="settings-section-anchor-pill"
-                    aria-hidden="true"
-                    transition={pillTransition}
-                    className="pointer-events-none absolute inset-0 rounded-full bg-[var(--glass-bg-active)] border border-[var(--accent-border,var(--accent-glow))] shadow-[0_4px_14px_-6px_var(--accent-glow)]"
-                    style={{ borderRadius: 9999 }}
-                  />
-                )}
-                <span className="relative z-10 whitespace-nowrap">
-                  {sec.label}
-                </span>
-              </button>
-            );
-          })}
+      {/* Compact Header */}
+      <header className="flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-2 text-[11px] font-medium tracking-[0.14em] uppercase text-[var(--text-tertiary)]">
+            <Sliders className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <span>PREFERENCES</span>
+          </div>
+          <h1 className="text-[28px] font-semibold tracking-[-0.025em] text-[var(--text-primary)]">
+            偏好设置
+          </h1>
         </div>
 
-        <div className="relative w-full sm:w-64 shrink-0">
-          <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[var(--text-tertiary)]" />
+        {/* Clean Single Search Input */}
+        <div className="relative w-full sm:w-72 shrink-0">
+          <Search className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[var(--text-tertiary)]" />
           <input
             type="text"
             value={settingsQuery}
@@ -892,17 +818,17 @@ export function SettingsPage() {
                 setSettingsQuery('');
               }
             }}
-            placeholder="搜索设置项（字体/WebDAV/快捷键）..."
+            placeholder="搜索设置（音质 / 字体 / 壁纸 / 云同步）"
             aria-label="搜索偏好设置"
-            className={`w-full h-8 pl-8 ${
-              hasSearchQuery ? 'pr-16' : 'pr-3'
-            } rounded-full bg-[var(--glass-bg)] border border-[var(--glass-border)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--accent)] transition-colors`}
+            className={`w-full h-9 pl-9 ${
+              hasSearchQuery ? 'pr-16' : 'pr-3.5'
+            } rounded-xl bg-[var(--glass-bg)] border border-[var(--glass-border)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:border-[var(--accent)] transition-colors`}
           />
           {hasSearchQuery && (
-            <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
+            <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
               <span
-                title={`命中 ${matchedSectionSet.size} / ${SETTINGS_SECTIONS.length} 个分区`}
-                className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[var(--accent)]"
+                title={`命中 ${matchedSectionSet.size} / ${SETTINGS_SECTIONS.length} 个分类`}
+                className="rounded-md border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[var(--accent)]"
               >
                 {matchedSectionSet.size}/{SETTINGS_SECTIONS.length}
               </span>
@@ -918,13 +844,131 @@ export function SettingsPage() {
             </div>
           )}
         </div>
+      </header>
+
+      {/* Mobile / Narrow Horizontal Category Rail */}
+      <nav
+        aria-label="设置分类导航"
+        className="lg:hidden flex items-center gap-1.5 overflow-x-auto no-scrollbar rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-1.5 backdrop-blur-xl"
+      >
+        {SETTINGS_SECTIONS.map((sec) => {
+          const Icon = sec.icon;
+          const active = !hasSearchQuery && activeSection === sec.id;
+          const dimmed = hasSearchQuery && !matchedSectionSet.has(sec.id);
+          return (
+            <button
+              key={sec.id}
+              type="button"
+              onClick={() => selectSection(sec.id)}
+              className={`btn-press relative inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition-colors ${
+                active
+                  ? 'bg-[var(--glass-bg-active)] text-[var(--text-primary)] border border-[var(--accent-border,var(--accent-glow))]'
+                  : dimmed
+                    ? 'text-[var(--text-muted)] opacity-45'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--glass-bg-hover)]'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5 shrink-0" strokeWidth={1.85} />
+              <span className="whitespace-nowrap">{sec.label}</span>
+            </button>
+          );
+        })}
       </nav>
 
-      <div className="2xl:grid 2xl:grid-cols-[minmax(0,1fr)_152px] 2xl:gap-6 items-start">
-      <div className="min-w-0 space-y-6">
+      {/* Unified Master-Detail Workspace: Left Category Sidebar (232px) + Focused Right Content Pane */}
+      <div className="grid grid-cols-1 lg:grid-cols-[232px_minmax(0,1fr)] gap-6 items-start">
+        {/* Left Navigation Column */}
+        <aside
+          aria-label="偏好设置分类"
+          className="hidden lg:block sticky top-[calc(var(--main-sticky-top,0px)+14px)] rounded-[22px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-2.5 backdrop-blur-xl space-y-3"
+        >
+          {groupedSections.map((group) => (
+            <div key={group.title} className="space-y-1">
+              <p className="px-3 pt-1 pb-0.5 text-[10.5px] font-semibold uppercase tracking-[0.12em] text-[var(--text-tertiary)]">
+                {group.title}
+              </p>
+              {group.items.map((sec) => {
+                const Icon = sec.icon;
+                const active = !hasSearchQuery && activeSection === sec.id;
+                const matched = hasSearchQuery && matchedSectionSet.has(sec.id);
+                const dimmed = hasSearchQuery && !matched;
+                return (
+                  <button
+                    key={sec.id}
+                    type="button"
+                    onClick={() => selectSection(sec.id)}
+                    className={`btn-press relative flex w-full items-center gap-2.5 rounded-2xl px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+                      active
+                        ? 'text-[var(--text-primary)]'
+                        : dimmed
+                          ? 'text-[var(--text-muted)] opacity-40 hover:opacity-75'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="settings-left-nav-pill"
+                        aria-hidden="true"
+                        transition={pillTransition}
+                        className="pointer-events-none absolute inset-0 rounded-2xl border border-[var(--accent-border,var(--accent-glow))] bg-[var(--glass-bg-active)] shadow-[0_6px_18px_-8px_var(--accent-glow)]"
+                      />
+                    )}
+                    <span
+                      className={`relative z-10 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition-colors ${
+                        active || matched
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                          : 'bg-[var(--glass-bg-inset)] text-[var(--text-tertiary)]'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4" strokeWidth={1.85} />
+                    </span>
+                    <div className="relative z-10 min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-[13px] font-medium truncate">
+                          {sec.label}
+                        </span>
+                        {matched && (
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]" />
+                        )}
+                      </div>
+                      <p className="text-[11px] text-[var(--text-tertiary)] truncate mt-0.5">
+                        {sec.desc}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+        </aside>
+
+        {/* Right Focused Content Stage */}
+        <div className="min-w-0 space-y-5">
+          {/* Active Category Context Bar */}
+          {!noMatches && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+              {hasSearchQuery ? (
+                <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                  <Search className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  <span>
+                    搜索「<strong className="text-[var(--text-primary)]">{settingsQuery.trim()}</strong>」命中 {matchedSectionSet.size} 个分类
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2.5">
+                  <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">
+                    {activeSectionMeta.label}
+                  </h2>
+                  <span className="text-xs text-[var(--text-tertiary)]">
+                    {activeSectionMeta.desc}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
 
       {noMatches && (
-        <div className="glass-card rounded-[26px] p-10 text-center space-y-3">
+        <div className="glass-card rounded-[24px] p-12 text-center space-y-3">
           <Search className="mx-auto w-7 h-7 text-[var(--text-tertiary)]" />
           <p className="text-[14px] font-medium text-[var(--text-primary)]">
             未找到与「{settingsQuery.trim()}」相关的设置项
@@ -938,25 +982,20 @@ export function SettingsPage() {
             className="glass-button inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-medium"
           >
             <RotateCcw className="w-3.5 h-3.5 text-[var(--accent)]" />
-            <span>显示全部设置</span>
+            <span>清空搜索</span>
           </button>
         </div>
       )}
 
-      {/* Card 1: Dual-Platform Accounts, Default Source & Unified Mode */}
+      {/* Section 1: Dual-Platform Accounts & Audio Quality */}
       {showSection('accounts') && (
-        <div id="settings-sec-accounts" className="scroll-mt-[calc(var(--main-sticky-top,0px)+5rem)]">
+        <div id="settings-sec-accounts" className="space-y-5">
           <DualPlatformSettingsCard />
-        </div>
-      )}
-
-      {/* Card 2: Audio Quality Settings */}
-      {showSection('quality') && (
-      <section
-        id="settings-sec-quality"
-        aria-label="音频设置"
-        className="scroll-mt-[calc(var(--main-sticky-top,0px)+5rem)] glass-card rounded-[26px] p-6 sm:p-7 flex flex-col justify-between gap-5"
-      >
+          <section
+            id="settings-sec-quality"
+            aria-label="音频设置"
+            className="glass-card rounded-[24px] p-6 flex flex-col justify-between gap-5"
+          >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <span className="w-8 h-8 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center">
@@ -1027,22 +1066,16 @@ export function SettingsPage() {
             );
           })}
         </div>
-      </section>
+          </section>
+        </div>
       )}
 
-      {/* Main Workspace Dual-Column Split: Visual Calibration (Left) + System & Sidebar Rail (Right) */}
-      {(showSection('visual') || showSection('window')) && (
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-      {/* Card 3: Lyricify Visual & Lyrics Calibration Panel */}
+      {/* Section 2: Appearance & Lyrics Calibration (Full-width single focused view) */}
       {showSection('visual') && (
       <section
         id="settings-sec-visual"
         aria-label="Lyricify 视觉与歌词调校"
-        className={`scroll-mt-[calc(var(--main-sticky-top,0px)+5rem)] ${
-          showSection('window')
-            ? 'xl:col-span-7 2xl:col-span-8'
-            : 'xl:col-span-12'
-        } glass-card rounded-[26px] p-6 sm:p-7 space-y-7`}
+        className="glass-card rounded-[24px] p-6 sm:p-7 space-y-6"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -1914,15 +1947,11 @@ export function SettingsPage() {
       </section>
       )}
 
-      {/* Right Column Stack: Window Behavior & Sidebar Navigation Order */}
+      {/* Section 4: Window Behavior & Sidebar Navigation Order */}
       {showSection('window') && (
       <div
         id="settings-sec-window"
-        className={`scroll-mt-[calc(var(--main-sticky-top,0px)+5rem)] ${
-          showSection('visual')
-            ? 'xl:col-span-5 2xl:col-span-4'
-            : 'xl:col-span-12'
-        } space-y-6`}
+        className="space-y-5"
       >
       {/* Card 4: Window Close Behavior & Playback Memory */}
       <section
@@ -2096,36 +2125,31 @@ export function SettingsPage() {
       </section>
       </div>
       )}
-      </div>
-      )}
-
-      {/* AMLL Dual-Key Lyrics Index & Offline Cache Library */}
-      {showSection('amll') && (
-        <div id="settings-sec-amll" className="scroll-mt-[calc(var(--main-sticky-top,0px)+5rem)]">
-          <AmllLyricsCacheCard />
+      {/* Section 5: AMLL Lyrics Library & Listening Archive Cloud Sync */}
+      {showSection('sync') && (
+        <div id="settings-sec-sync" className="space-y-5">
+          <div id="settings-sec-amll">
+            <AmllLyricsCacheCard />
+          </div>
+          <div id="settings-sec-cloudsync">
+            <CloudSyncSettingsCard />
+          </div>
         </div>
       )}
 
-      {/* Listening Archive Cloud Sync (Open REST API & WebDAV) */}
-      {showSection('cloudsync') && (
-        <div id="settings-sec-cloudsync" className="scroll-mt-[calc(var(--main-sticky-top,0px)+5rem)]">
-          <CloudSyncSettingsCard />
-        </div>
-      )}
-
-      {/* Custom Wallpaper + Dynamic Album Gradient Overlay Studio */}
+      {/* Section 3: Custom Wallpaper Studio */}
       {showSection('wallpaper') && (
-        <div id="settings-sec-wallpaper" className="scroll-mt-[calc(var(--main-sticky-top,0px)+5rem)]">
+        <div id="settings-sec-wallpaper">
           <WallpaperSettingsCard />
         </div>
       )}
 
-      {/* Card 8: About ScaiomMusic Architecture, Local Privacy & Shortcuts */}
+      {/* Section 6: About & Privacy */}
       {showSection('about') && (
         <section
           id="settings-sec-about"
           aria-label="关于 ScaiomMusic"
-          className="scroll-mt-[calc(var(--main-sticky-top,0px)+5rem)] glass-card rounded-[26px] p-6 sm:p-7 space-y-5"
+          className="glass-card rounded-[24px] p-6 sm:p-7 space-y-5"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
@@ -2201,55 +2225,7 @@ export function SettingsPage() {
           </div>
         </section>
       )}
-      </div>
-
-      {/* 2xl Wide-Screen Synchronized Floating Mini Section Outline Rail */}
-      <aside
-        aria-label="设置分区快速目录"
-        className="hidden 2xl:block sticky top-[calc(var(--main-sticky-top,0px)+4.75rem)]"
-      >
-        <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-2 backdrop-blur-xl space-y-1">
-          <p className="px-2.5 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--text-tertiary)]">
-            快速跳转
-          </p>
-          {SETTINGS_SECTIONS.map((sec) => {
-            const active = activeAnchor === sec.id;
-            const dimmed = hasSearchQuery && !matchedSectionSet.has(sec.id);
-            return (
-              <button
-                key={sec.id}
-                type="button"
-                onClick={() => scrollToSection(sec)}
-                className={`btn-press relative flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs font-medium transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
-                  active
-                    ? 'text-[var(--text-primary)] font-semibold'
-                    : dimmed
-                      ? 'text-[var(--text-muted)] opacity-45 hover:opacity-80'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {active && (
-                  <motion.span
-                    layoutId="settings-side-outline-pill"
-                    aria-hidden="true"
-                    transition={pillTransition}
-                    className="pointer-events-none absolute inset-0 rounded-xl border border-[var(--accent-border,var(--accent-glow))] bg-[var(--glass-bg-active)]"
-                  />
-                )}
-                <span
-                  aria-hidden="true"
-                  className={`relative z-10 h-1.5 w-1.5 shrink-0 rounded-full transition-colors ${
-                    active
-                      ? 'bg-[var(--accent)] shadow-[0_0_8px_var(--accent-glow)]'
-                      : 'bg-[var(--text-muted)] opacity-45'
-                  }`}
-                />
-                <span className="relative z-10 truncate">{sec.label}</span>
-              </button>
-            );
-          })}
         </div>
-      </aside>
       </div>
 
       {/* 5-Second Floating Undo Toast for Visual Reset */}
