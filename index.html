@@ -1,9 +1,47 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="dark" data-reduce-motion="false">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>ScaiomMusic</title>
+    <style>
+      html,
+      body,
+      #root {
+        background-color: var(--bg-base, #0d1018);
+        color-scheme: dark;
+      }
+      html[data-theme='light'],
+      html[data-theme='light'] body,
+      html[data-theme='light'] #root {
+        background-color: var(--bg-base, #eef1f7);
+        color-scheme: light;
+      }
+      html[data-window-mode='desktop-lyric'],
+      html[data-window-mode='desktop-lyric'] body,
+      html[data-window-mode='desktop-lyric'] #root {
+        background: transparent !important;
+        background-color: transparent !important;
+      }
+    </style>
+    <script>
+      (function () {
+        var root = document.documentElement;
+        if (window.location.hash.indexOf('#/desktop-lyric') === 0) {
+          root.setAttribute('data-window-mode', 'desktop-lyric');
+        }
+        try {
+          var rm = window.localStorage.getItem('scaiom:reduce-motion');
+          if (rm === 'true' || rm === 'false') {
+            root.setAttribute('data-reduce-motion', rm);
+          }
+          var tm = window.localStorage.getItem('scaiom:theme-mode');
+          if (tm === 'light' || tm === 'dark') {
+            root.setAttribute('data-theme', tm);
+          }
+        } catch (_e) {}
+      })();
+    </script>
     <link
       rel="icon"
       type="image/svg+xml"
@@ -14,11 +52,25 @@
     <link
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Noto+Sans+SC:wght@400;500;600;700;800;900&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
       rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
     />
     <link
-      href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@500;600;700&family=Playfair+Display:ital,wght@0,500;0,600;0,700;1,400;1,500;1,600&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,500;0,600;0,700;1,400;1,500;1,600&display=swap"
       rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
     />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Noto+Sans+SC:wght@400;500;600;700;800;900&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+        rel="stylesheet"
+      />
+      <link
+        href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,500;0,600;0,700;1,400;1,500;1,600&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
   </head>
   <body class="overflow-hidden select-none antialiased">
     <div id="root"></div>

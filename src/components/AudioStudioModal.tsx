@@ -7,23 +7,29 @@ import React, {
   useSyncExternalStore,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
+import { AnimatePresence, motion, type Variants } from 'framer-motion';
 import { invoke } from '@tauri-apps/api/core';
 import {
-  BarChart3,
+  Activity,
+  AudioWaveform,
+  BookmarkPlus,
   Check,
+  ClipboardPaste,
   CloudRain,
   Copy,
+  Crosshair,
   Disc3,
   Download,
   Edit3,
+  FileText,
+  Film,
   Flame,
+  Gauge,
+  Headphones,
   Image as ImageIcon,
   ListMusic,
   Maximize2,
   Moon,
-  Music2,
-  Play,
   Power,
   Radio,
   RotateCcw,
@@ -32,34 +38,87 @@ import {
   Sun,
   Timer,
   Trash2,
-  User,
+  Upload,
+  Video,
   Volume2,
   VolumeX,
   Waves,
   X,
 } from 'lucide-react';
+import {
+  EASE_OUT_CUBIC,
+  useAppReducedMotion,
+} from '../constants/motion';
 import { catalogGetHome, isTauriRuntime } from '../services/api';
 import {
   buildPaletteFromAccent,
   createFallbackArtworkCanvas,
   loadArtworkTextureSource,
-  rgbToHex,
   type Palette4,
 } from '../services/artwork';
 import {
   AMBIENT_SCENE_PRESETS,
   AMBIENT_TRACKS,
+  CONCERT_ACOUSTIC_PROFILES,
+  CONCERT_MODE_DEFAULTS,
+  CONCERT_VENUES,
+  EQ_FREQUENCIES,
   EQ_LABELS,
   EQ_PRESETS,
+  LOUDNESS_MODES,
+  SPATIAL_ROOM_PRESETS,
   audioStudio,
+  getDefaultSeatForVenue,
+  resolveConcertSeatTelemetry,
   type AmbientTrackId,
+  type ConcertAcousticProfile,
+  type ConcertVenueId,
 } from '../services/audioStudio';
 import {
-  formatListeningDuration,
-  listeningStats,
-} from '../services/listeningStats';
+  CONCERT_SPEED_OF_SOUND_MPS,
+  computeConcertDspParams,
+} from '../utils/concertModeEngine';
+import type { ConcertElevationTier } from '../utils/concertSeatGeometry';
+import { cloudSync, isCloudSyncConfigured } from '../services/cloudSync';
+import { listeningStats } from '../services/listeningStats';
 import { playbackClock, usePlayerStore } from '../store/playerStore';
-import type { LyricLine, Song } from '../types/music';
+import type {
+  LyricLine,
+  PosterAspectRatio,
+  Song,
+  SpatialRoomPreset,
+} from '../types/music';
+import { getPosterDimensions } from '../utils/audioDspMath';
+import { formatEqImportFormatLabel } from '../utils/eqPresetCodec';
+import {
+  MAX_POSTER_LYRIC_LINES,
+  POSTER_ALIGNMENTS,
+  POSTER_FONTS,
+  POSTER_FONT_SCALES,
+  POSTER_PLATFORM_MODES,
+  POSTER_STYLES,
+  loadPosterStudioPrefs,
+  renderLyricPosterToCanvas,
+  resolvePosterPlatformBadge,
+  savePosterStudioPrefs,
+  type PosterFontId,
+  type PosterFontScaleId,
+  type PosterPlatformMode,
+  type PosterRenderParams,
+  type PosterStyleId,
+  type PosterTextAlignId,
+} from '../utils/lyricPosterRenderer';
+import { AnnualReportModal } from './AnnualReportModal';
+import { ConcertVenueSeatMap } from './ConcertVenueSeatMap';
+import { ListeningArchivePanel } from './ListeningArchivePanel';
+import {
+  CONTROL_WELL_SHADOW,
+  SETTINGS_TONE,
+  SettingsSegmented,
+  SettingsSwitch,
+  THUMB_PORCELAIN_SHADOW,
+  type SettingsSegmentedOption,
+} from './settings/SettingsPrimitives';
 
 export interface AudioStudioModalProps {
   open: boolean;
@@ -67,7 +126,19 @@ export interface AudioStudioModalProps {
 }
 
 type StudioTabId = 'eq' | 'ambient' | 'archive';
-type PosterStyleId = 'vinyl' | 'magazine' | 'aurora';
+type TuningSubviewId = 'concert' | 'eq' | 'space';
+
+const STUDIO_TAB_ORDER: Record<StudioTabId, number> = {
+  eq: 0,
+  ambient: 1,
+  archive: 2,
+};
+
+const TUNING_SUBVIEW_ORDER: Record<TuningSubviewId, number> = {
+  concert: 0,
+  eq: 1,
+  space: 2,
+};
 
 interface AmbientBackdropPreset {
   id: 'focus' | 'balanced' | 'aurora';
@@ -77,29 +148,22 @@ interface AmbientBackdropPreset {
   bgBlur: number;
 }
 
+type AmbientBackdropPresetId = AmbientBackdropPreset['id'];
+
 const AMBIENT_BACKDROP_PRESETS: AmbientBackdropPreset[] = [
-  {
-    id: 'focus',
-    label: '静谧微光',
-    desc: '低干扰专注',
-    bgIntensity: 0.36,
-    bgBlur: 96,
-  },
-  {
-    id: 'balanced',
-    label: '柔和流光',
-    desc: '默认均衡',
-    bgIntensity: 0.78,
-    bgBlur: 68,
-  },
-  {
-    id: 'aurora',
-    label: '绚丽极光',
-    desc: '沉浸浓彩',
-    bgIntensity: 0.96,
-    bgBlur: 46,
-  },
+  { id: 'focus', label: '静谧', desc: '低干扰 · 柔和漫射', bgIntensity: 0.36, bgBlur: 96 },
+  { id: 'balanced', label: '均衡', desc: '标准动态流光平衡', bgIntensity: 0.78, bgBlur: 68 },
+  { id: 'aurora', label: '浓彩', desc: '饱满封面色彩律动', bgIntensity: 0.96, bgBlur: 46 },
 ];
+
+function resolveActiveBackdropPresetId(
+  bgIntensity: number
+): AmbientBackdropPresetId {
+  if (!Number.isFinite(bgIntensity)) return 'balanced';
+  if (bgIntensity <= 0.56) return 'focus';
+  if (bgIntensity >= 0.88) return 'aurora';
+  return 'balanced';
+}
 
 const SLEEP_PRESETS: Array<{ label: string; minutes: number }> = [
   { label: '15分', minutes: 15 },
@@ -108,24 +172,82 @@ const SLEEP_PRESETS: Array<{ label: string; minutes: number }> = [
   { label: '60分', minutes: 60 },
 ];
 
-const POSTER_STYLES: Array<{
-  id: PosterStyleId;
-  label: string;
-  desc: string;
-}> = [
-  { id: 'vinyl', label: '黑胶经典', desc: '深邃唱盘与暖金印刻' },
-  { id: 'magazine', label: '杂志留白', desc: '美术纸质与瑞士排版' },
-  { id: 'aurora', label: '极光沉浸', desc: '专辑流光与通透磨砂' },
+const CROSSFADE_PRESETS = [0, 3, 6, 9, 12] as const;
+const SPEED_PRESETS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] as const;
+
+const CONCERT_ELEVATION_TIER_LABELS: Record<ConcertElevationTier, string> = {
+  pit: '护栏 VIP 池',
+  floor: '内场平地',
+  'lower-bowl': '一层环台',
+  'club-mid': '中层环廊',
+  'upper-stand': '顶层天幕',
+};
+
+const CONCERT_VENUE_COMPACT_LABELS: Record<ConcertVenueId, string> = {
+  livehouse: 'Livehouse',
+  arena: '万人体育馆',
+  stadium: 'SoFi 体育场',
+};
+
+const CONCERT_PROFILE_DISPLAY_ORDER: readonly ConcertAcousticProfile[] = [
+  'imax-film',
+  'fancam-live',
+  'classic',
 ];
 
-const POSTER_W = 1080;
-const POSTER_H = 1440;
+const CONCERT_PROFILE_ICONS: Record<
+  ConcertAcousticProfile,
+  React.ComponentType<{ className?: string }>
+> = {
+  'imax-film': Film,
+  'fancam-live': Video,
+  classic: AudioWaveform,
+};
+
+const POSTER_ASPECTS: Array<{
+  id: PosterAspectRatio;
+  label: string;
+  aspectClass: string;
+}> = [
+  { id: '3:4', label: '3:4', aspectClass: 'aspect-[3/4]' },
+  { id: '9:16', label: '9:16', aspectClass: 'aspect-[9/16]' },
+  { id: '1:1', label: '1:1', aspectClass: 'aspect-square' },
+];
+
+const EQ_FREQ_MIN = 20;
+const EQ_FREQ_MAX = 20000;
+const EQ_LOG_RATIO = Math.log(EQ_FREQ_MAX / EQ_FREQ_MIN);
+
+function freqToNormX(freq: number): number {
+  const clamped = Math.max(EQ_FREQ_MIN, Math.min(EQ_FREQ_MAX, freq));
+  return Math.log(clamped / EQ_FREQ_MIN) / EQ_LOG_RATIO;
+}
 
 function formatCountdown(ms: number): string {
   const totalSec = Math.max(0, Math.ceil(ms / 1000));
-  const min = Math.floor(totalSec / 60);
+  const hours = Math.floor(totalSec / 3600);
+  const min = Math.floor((totalSec % 3600) / 60);
   const sec = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}:${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+  }
   return `${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+}
+
+function buildHorizontalScrollMask(
+  fadeLeft: boolean,
+  fadeRight: boolean
+): React.CSSProperties {
+  if (!fadeLeft && !fadeRight) return {};
+  const leftStop = fadeLeft ? 'transparent 0px, #000 20px' : '#000 0px';
+  const rightStop = fadeRight
+    ? '#000 calc(100% - 20px), transparent 100%'
+    : '#000 100%';
+  const grad = `linear-gradient(90deg, ${leftStop}, ${rightStop})`;
+  return {
+    maskImage: grad,
+    WebkitMaskImage: grad,
+  };
 }
 
 function formatDb(db: number): string {
@@ -142,14 +264,11 @@ function sanitizeFilenamePart(raw: string): string {
     .slice(0, 42);
 }
 
-function formatPosterDate(now = new Date()): string {
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}.${m}.${d}`;
-}
-
-function withHexAlpha(hex: string, alphaHex: string, fallback = '#f28ba8'): string {
+function withHexAlpha(
+  hex: string,
+  alphaHex: string,
+  fallback = '#f28ba8'
+): string {
   const raw = (hex || fallback).trim().replace(/^#/, '');
   let normalized = raw;
   if (raw.length === 3) {
@@ -179,48 +298,6 @@ function roundedRectPath(
   ctx.arcTo(x, y + h, x, y, radius);
   ctx.arcTo(x, y, x + w, y, radius);
   ctx.closePath();
-}
-
-function wrapCanvasText(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number,
-  maxLines = 4
-): string[] {
-  const clean = text.trim();
-  if (!clean) return [];
-  const lines: string[] = [];
-  let current = '';
-
-  const chars = Array.from(clean);
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i];
-    const candidate = current + ch;
-    if (ctx.measureText(candidate).width <= maxWidth) {
-      current = candidate;
-    } else {
-      // Try keeping English words unbroken when a space exists reasonably close to end
-      const lastSpace = current.lastIndexOf(' ');
-      if (lastSpace > current.length * 0.45 && /[A-Za-z0-9]/.test(ch)) {
-        lines.push(current.slice(0, lastSpace).trimEnd());
-        current = current.slice(lastSpace + 1) + ch;
-      } else {
-        if (current) lines.push(current.trimEnd());
-        current = ch === ' ' ? '' : ch;
-      }
-      if (lines.length >= maxLines) {
-        const lastIdx = lines.length - 1;
-        let tail = lines[lastIdx];
-        while (tail.length > 1 && ctx.measureText(`${tail}…`).width > maxWidth) {
-          tail = tail.slice(0, -1);
-        }
-        lines[lastIdx] = `${tail}…`;
-        return lines;
-      }
-    }
-  }
-  if (current) lines.push(current.trimEnd());
-  return lines.slice(0, maxLines);
 }
 
 interface PosterCoverSource {
@@ -345,670 +422,473 @@ async function loadHighResPosterCover(
   };
 }
 
-function drawCoverCenterCrop(
-  ctx: CanvasRenderingContext2D,
-  source: HTMLImageElement | HTMLCanvasElement,
-  srcW: number,
-  srcH: number,
-  dx: number,
-  dy: number,
-  dw: number,
-  dh: number
+/**
+ * Stepped halving downsampler eliminates moire on fine vinyl grooves and
+ * thin editorial hairlines when displaying a 1080~1920px poster inside a 170~260px preview box.
+ */
+function drawSteppedDownsampledPreview(
+  srcCanvas: HTMLCanvasElement,
+  dstCanvas: HTMLCanvasElement,
+  targetCssWidth: number
 ): void {
-  const srcRatio = srcW / Math.max(1, srcH);
-  const dstRatio = dw / Math.max(1, dh);
-  let sx = 0;
-  let sy = 0;
-  let sw = srcW;
-  let sh = srcH;
-  if (srcRatio > dstRatio) {
-    sw = srcH * dstRatio;
-    sx = (srcW - sw) / 2;
-  } else {
-    sh = srcW / dstRatio;
-    sy = (srcH - sh) / 2;
+  const dpr =
+    typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 2;
+  const aspect = srcCanvas.height / Math.max(1, srcCanvas.width);
+  const targetW = Math.max(
+    180,
+    Math.min(srcCanvas.width, Math.round(targetCssWidth * dpr * 1.5))
+  );
+  const targetH = Math.max(180, Math.round(targetW * aspect));
+
+  dstCanvas.width = targetW;
+  dstCanvas.height = targetH;
+  const dstCtx = dstCanvas.getContext('2d');
+  if (!dstCtx) return;
+
+  let current: HTMLCanvasElement = srcCanvas;
+  let cw = srcCanvas.width;
+  let ch = srcCanvas.height;
+
+  while (cw * 0.5 > targetW * 1.15 && ch * 0.5 > targetH * 1.15) {
+    const nextW = Math.max(targetW, Math.round(cw * 0.5));
+    const nextH = Math.max(targetH, Math.round(ch * 0.5));
+    const stepCanvas = document.createElement('canvas');
+    stepCanvas.width = nextW;
+    stepCanvas.height = nextH;
+    const stepCtx = stepCanvas.getContext('2d');
+    if (!stepCtx) break;
+    stepCtx.imageSmoothingEnabled = true;
+    stepCtx.imageSmoothingQuality = 'high';
+    stepCtx.drawImage(current, 0, 0, cw, ch, 0, 0, nextW, nextH);
+    current = stepCanvas;
+    cw = nextW;
+    ch = nextH;
   }
-  ctx.drawImage(source, sx, sy, sw, sh, dx, dy, dw, dh);
+
+  dstCtx.clearRect(0, 0, targetW, targetH);
+  dstCtx.imageSmoothingEnabled = true;
+  dstCtx.imageSmoothingQuality = 'high';
+  dstCtx.drawImage(current, 0, 0, cw, ch, 0, 0, targetW, targetH);
 }
 
-interface PosterRenderParams {
-  style: PosterStyleId;
-  songTitle: string;
-  artistText: string;
-  albumName: string;
-  lines: Array<{ text: string; trans?: string }>;
-  showTrans: boolean;
-  cover: PosterCoverSource;
-  accentPaletteHex: [string, string, string, string];
+function buildVerticalScrollMask(
+  fadeTop: boolean,
+  fadeBottom: boolean
+): React.CSSProperties | undefined {
+  if (!fadeTop && !fadeBottom) return undefined;
+  const topStop = fadeTop ? 'transparent 0px, #000 14px' : '#000 0px';
+  const bottomStop = fadeBottom
+    ? '#000 calc(100% - 18px), transparent 100%'
+    : '#000 100%';
+  const mask = `linear-gradient(to bottom, ${topStop}, ${bottomStop})`;
+  return { maskImage: mask, WebkitMaskImage: mask };
 }
 
 function renderLyricPoster(
   canvas: HTMLCanvasElement,
   params: PosterRenderParams
 ): void {
-  canvas.width = POSTER_W;
-  canvas.height = POSTER_H;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-
-  const { style, songTitle, artistText, albumName, lines, showTrans, cover } = params;
-  const paletteHex = cover.palette.map(rgbToHex) as [
-    string,
-    string,
-    string,
-    string,
-  ];
-  const deepHex = paletteHex[0] || params.accentPaletteHex[0] || '#1c1830';
-  const primaryHex = paletteHex[1] || params.accentPaletteHex[1] || '#e377a6';
-  const secondaryHex = paletteHex[2] || params.accentPaletteHex[2] || '#7cb8f7';
-  const highlightHex = paletteHex[3] || params.accentPaletteHex[3] || '#ffd0e2';
-  const dateStr = formatPosterDate();
-  const displayLines =
-    lines.length > 0
-      ? lines.slice(0, 4)
-      : [{ text: '把旋律折进夜色里，让每一帧都泛起微光。' }];
-
-  ctx.clearRect(0, 0, POSTER_W, POSTER_H);
-
-  // =========================================================================
-  // STYLE 1: 黑胶经典 (Vinyl Classic)
-  // =========================================================================
-  if (style === 'vinyl') {
-    const bg = ctx.createLinearGradient(0, 0, POSTER_W, POSTER_H);
-    bg.addColorStop(0, '#0d1018');
-    bg.addColorStop(0.48, '#141724');
-    bg.addColorStop(1, '#090b12');
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, POSTER_W, POSTER_H);
-
-    // Subtle colored stage backlight behind vinyl disc
-    const backGlow = ctx.createRadialGradient(
-      POSTER_W * 0.5,
-      460,
-      40,
-      POSTER_W * 0.5,
-      460,
-      540
-    );
-    backGlow.addColorStop(0, withHexAlpha(primaryHex, '48'));
-    backGlow.addColorStop(0.5, withHexAlpha(deepHex, '40', '#1c1830'));
-    backGlow.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = backGlow;
-    ctx.fillRect(0, 0, POSTER_W, POSTER_H);
-
-    // Outer champagne hairline border
-    ctx.strokeStyle = 'rgba(245, 207, 134, 0.22)';
-    ctx.lineWidth = 2;
-    roundedRectPath(ctx, 42, 42, POSTER_W - 84, POSTER_H - 84, 28);
-    ctx.stroke();
-
-    // Top masthead
-    ctx.fillStyle = 'rgba(245, 207, 134, 0.82)';
-    ctx.font = '600 22px "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText('SCAIOM STUDIO · VINYL EDITION', 86, 108);
-    ctx.textAlign = 'right';
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
-    ctx.font = '500 22px "Inter", monospace';
-    ctx.fillText(dateStr, POSTER_W - 86, 108);
-
-    // Glossy 12-inch vinyl disc
-    const cx = POSTER_W / 2;
-    const cy = 468;
-    const discR = 310;
-
-    ctx.save();
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
-    ctx.shadowBlur = 72;
-    ctx.shadowOffsetY = 26;
-    ctx.beginPath();
-    ctx.arc(cx, cy, discR, 0, Math.PI * 2);
-    ctx.fillStyle = '#0e1017';
-    ctx.fill();
-    ctx.restore();
-
-    // Vinyl disc radial surface sheen
-    const discGrad = ctx.createRadialGradient(
-      cx - 80,
-      cy - 90,
-      30,
-      cx,
-      cy,
-      discR
-    );
-    discGrad.addColorStop(0, '#2b2f3d');
-    discGrad.addColorStop(0.35, '#13151e');
-    discGrad.addColorStop(0.75, '#0b0d13');
-    discGrad.addColorStop(1, '#1b1f2c');
-    ctx.beginPath();
-    ctx.arc(cx, cy, discR, 0, Math.PI * 2);
-    ctx.fillStyle = discGrad;
-    ctx.fill();
-
-    // Concentric vinyl micro-grooves
-    for (let r = 198; r < discR - 10; r += 7) {
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      ctx.strokeStyle =
-        r % 21 === 0 ? 'rgba(255,255,255,0.085)' : 'rgba(255,255,255,0.032)';
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-    }
-
-    // Specular light wedges across grooves
-    ctx.save();
-    ctx.beginPath();
-    ctx.arc(cx, cy, discR - 2, 0, Math.PI * 2);
-    ctx.clip();
-    const wedge = ctx.createLinearGradient(
-      cx - discR,
-      cy - discR,
-      cx + discR,
-      cy + discR
-    );
-    wedge.addColorStop(0, 'rgba(255,255,255,0)');
-    wedge.addColorStop(0.46, 'rgba(255,255,255,0.09)');
-    wedge.addColorStop(0.54, 'rgba(255,255,255,0.02)');
-    wedge.addColorStop(1, 'rgba(255,255,255,0)');
-    ctx.fillStyle = wedge;
-    ctx.fillRect(cx - discR, cy - discR, discR * 2, discR * 2);
-    ctx.restore();
-
-    // Outer rim ring
-    ctx.beginPath();
-    ctx.arc(cx, cy, discR, 0, Math.PI * 2);
-    ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    // Circular album artwork center label
-    const artR = 186;
-    ctx.save();
-    ctx.beginPath();
-    ctx.arc(cx, cy, artR, 0, Math.PI * 2);
-    ctx.clip();
-    drawCoverCenterCrop(
-      ctx,
-      cover.image,
-      cover.width,
-      cover.height,
-      cx - artR,
-      cy - artR,
-      artR * 2,
-      artR * 2
-    );
-    ctx.restore();
-
-    // Gold label bezel & center spindle hole
-    ctx.beginPath();
-    ctx.arc(cx, cy, artR, 0, Math.PI * 2);
-    ctx.strokeStyle = 'rgba(245, 207, 134, 0.55)';
-    ctx.lineWidth = 3;
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.arc(cx, cy, 22, 0, Math.PI * 2);
-    ctx.fillStyle = '#0e1017';
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(245, 207, 134, 0.45)';
-    ctx.lineWidth = 2.5;
-    ctx.stroke();
-
-    // Champagne divider with center diamond
-    const divY = 838;
-    ctx.strokeStyle = 'rgba(245, 207, 134, 0.28)';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(116, divY);
-    ctx.lineTo(cx - 24, divY);
-    ctx.moveTo(cx + 24, divY);
-    ctx.lineTo(POSTER_W - 116, divY);
-    ctx.stroke();
-
-    ctx.fillStyle = 'rgba(245, 207, 134, 0.85)';
-    ctx.beginPath();
-    ctx.moveTo(cx, divY - 8);
-    ctx.lineTo(cx + 8, divY);
-    ctx.lineTo(cx, divY + 8);
-    ctx.lineTo(cx - 8, divY);
-    ctx.closePath();
-    ctx.fill();
-
-    // Lyric quote block
-    const lineCount = displayLines.length;
-    const fontSize = lineCount <= 2 ? 44 : lineCount === 3 ? 38 : 34;
-    const lineStep = Math.round(fontSize * 1.58);
-    let cursorY = 928;
-    ctx.textAlign = 'center';
-
-    for (const item of displayLines) {
-      ctx.font = `600 ${fontSize}px "Georgia", "Noto Serif SC", "Songti SC", "PingFang SC", serif`;
-      ctx.fillStyle = 'rgba(252, 248, 240, 0.96)';
-      const wrapped = wrapCanvasText(ctx, item.text, POSTER_W - 210, 2);
-      for (const seg of wrapped) {
-        ctx.fillText(seg, cx, cursorY);
-        cursorY += lineStep;
-      }
-      if (showTrans && item.trans && item.trans.trim()) {
-        ctx.font = `400 ${Math.round(fontSize * 0.6)}px "PingFang SC", "Microsoft YaHei UI", sans-serif`;
-        ctx.fillStyle = 'rgba(232, 224, 210, 0.56)';
-        const transWrapped = wrapCanvasText(ctx, item.trans, POSTER_W - 240, 1);
-        for (const tSeg of transWrapped) {
-          ctx.fillText(tSeg, cx, cursorY - Math.round(lineStep * 0.25));
-          cursorY += Math.round(fontSize * 0.95);
-        }
-      }
-      cursorY += 12;
-      if (cursorY > 1205) break;
-    }
-
-    // Bottom track metadata block
-    ctx.textAlign = 'left';
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
-    ctx.font = '700 34px "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif';
-    const titleLines = wrapCanvasText(ctx, songTitle || '未命名曲目', 640, 1);
-    ctx.fillText(titleLines[0] || '未命名曲目', 92, 1286);
-
-    ctx.fillStyle = 'rgba(232, 238, 248, 0.64)';
-    ctx.font = '400 24px "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif';
-    const subMeta = albumName
-      ? `${artistText || '未知歌手'} · 《${albumName}》`
-      : artistText || '未知歌手';
-    const subLines = wrapCanvasText(ctx, subMeta, 640, 1);
-    ctx.fillText(subLines[0] || '', 92, 1330);
-
-    // Brand signature bottom right
-    ctx.textAlign = 'right';
-    ctx.fillStyle = 'rgba(245, 207, 134, 0.8)';
-    ctx.font = '600 22px "Inter", "PingFang SC", sans-serif';
-    ctx.fillText('ScaiomMusic', POSTER_W - 92, 1292);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.42)';
-    ctx.font = '400 18px "PingFang SC", sans-serif';
-    ctx.fillText('流光工坊 · 歌词手札', POSTER_W - 92, 1326);
-    return;
-  }
-
-  // =========================================================================
-  // STYLE 2: 杂志留白 (Editorial Magazine Minimal)
-  // =========================================================================
-  if (style === 'magazine') {
-    const paperGrad = ctx.createLinearGradient(0, 0, POSTER_W, POSTER_H);
-    paperGrad.addColorStop(0, '#f8f6f1');
-    paperGrad.addColorStop(1, '#eeeae1');
-    ctx.fillStyle = paperGrad;
-    ctx.fillRect(0, 0, POSTER_W, POSTER_H);
-
-    // Soft editorial tint wash at top-right corner
-    const cornerWash = ctx.createRadialGradient(
-      POSTER_W * 0.85,
-      180,
-      20,
-      POSTER_W * 0.85,
-      180,
-      460
-    );
-    cornerWash.addColorStop(0, withHexAlpha(primaryHex, '1c'));
-    cornerWash.addColorStop(1, 'rgba(255,255,255,0)');
-    ctx.fillStyle = cornerWash;
-    ctx.fillRect(0, 0, POSTER_W, POSTER_H);
-
-    // Crisp architectural outer border
-    ctx.strokeStyle = 'rgba(23, 26, 36, 0.14)';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(48, 48, POSTER_W - 96, POSTER_H - 96);
-
-    // Top Swiss masthead
-    ctx.fillStyle = '#191d27';
-    ctx.font = '700 22px "Inter", "PingFang SC", sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText('ISSUE / LYRIC ARCHIVE', 88, 108);
-    ctx.textAlign = 'right';
-    ctx.fillStyle = 'rgba(25, 29, 39, 0.54)';
-    ctx.font = '500 22px "Inter", monospace';
-    ctx.fillText(dateStr, POSTER_W - 88, 108);
-
-    ctx.strokeStyle = 'rgba(23, 26, 36, 0.14)';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(88, 132);
-    ctx.lineTo(POSTER_W - 88, 132);
-    ctx.stroke();
-
-    // Centered square album cover with refined gallery mat shadow
-    const artSize = 528;
-    const artX = (POSTER_W - artSize) / 2;
-    const artY = 186;
-
-    ctx.save();
-    ctx.shadowColor = 'rgba(20, 24, 38, 0.18)';
-    ctx.shadowBlur = 46;
-    ctx.shadowOffsetY = 22;
-    ctx.fillStyle = '#ffffff';
-    roundedRectPath(ctx, artX - 14, artY - 14, artSize + 28, artSize + 28, 12);
-    ctx.fill();
-    ctx.restore();
-
-    ctx.save();
-    roundedRectPath(ctx, artX, artY, artSize, artSize, 6);
-    ctx.clip();
-    drawCoverCenterCrop(
-      ctx,
-      cover.image,
-      cover.width,
-      cover.height,
-      artX,
-      artY,
-      artSize,
-      artSize
-    );
-    ctx.restore();
-
-    // Palette color swatch strip right beneath cover
-    const swatchY = artY + artSize + 44;
-    const swatchW = 46;
-    const swatchGap = 14;
-    const totalSwatchW = swatchW * 4 + swatchGap * 3;
-    let sx = (POSTER_W - totalSwatchW) / 2;
-    for (const hex of paletteHex) {
-      ctx.fillStyle = hex;
-      roundedRectPath(ctx, sx, swatchY, swatchW, 10, 5);
-      ctx.fill();
-      sx += swatchW + swatchGap;
-    }
-
-    // Left-aligned editorial quote block with colored vertical accent bar
-    const quoteLeft = 128;
-    const quoteTop = 838;
-    const lineCount = displayLines.length;
-    const fontSize = lineCount <= 2 ? 44 : lineCount === 3 ? 38 : 34;
-    const lineStep = Math.round(fontSize * 1.56);
-    let cursorY = quoteTop + fontSize;
-    ctx.textAlign = 'left';
-
-    const startBarY = quoteTop + 8;
-    for (const item of displayLines) {
-      ctx.font = `600 ${fontSize}px "Noto Serif SC", "Songti SC", "Georgia", "PingFang SC", serif`;
-      ctx.fillStyle = '#171a24';
-      const wrapped = wrapCanvasText(ctx, item.text, POSTER_W - 240, 2);
-      for (const seg of wrapped) {
-        ctx.fillText(seg, quoteLeft, cursorY);
-        cursorY += lineStep;
-      }
-      if (showTrans && item.trans && item.trans.trim()) {
-        ctx.font = `400 ${Math.round(fontSize * 0.58)}px "Inter", "PingFang SC", sans-serif`;
-        ctx.fillStyle = 'rgba(25, 29, 39, 0.52)';
-        const transWrapped = wrapCanvasText(ctx, item.trans, POSTER_W - 240, 1);
-        for (const tSeg of transWrapped) {
-          ctx.fillText(tSeg, quoteLeft, cursorY - Math.round(lineStep * 0.25));
-          cursorY += Math.round(fontSize * 0.92);
-        }
-      }
-      cursorY += 10;
-      if (cursorY > 1190) break;
-    }
-
-    // Vertical accent rule beside lyrics
-    const endBarY = Math.min(1196, Math.max(startBarY + 60, cursorY - 22));
-    ctx.fillStyle = primaryHex;
-    roundedRectPath(ctx, 94, startBarY, 7, endBarY - startBarY, 4);
-    ctx.fill();
-
-    // Footer divider & track info
-    ctx.strokeStyle = 'rgba(23, 26, 36, 0.14)';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(88, 1236);
-    ctx.lineTo(POSTER_W - 88, 1236);
-    ctx.stroke();
-
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#161a24';
-    ctx.font = '700 32px "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif';
-    const titleStr = wrapCanvasText(ctx, songTitle || '未命名曲目', 640, 1)[0] || '';
-    ctx.fillText(titleStr, 88, 1294);
-
-    ctx.fillStyle = 'rgba(25, 29, 39, 0.58)';
-    ctx.font = '400 22px "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif';
-    const artistLine = albumName
-      ? `${artistText || '未知歌手'} — ${albumName}`
-      : artistText || '未知歌手';
-    ctx.fillText(wrapCanvasText(ctx, artistLine, 640, 1)[0] || '', 88, 1334);
-
-    ctx.textAlign = 'right';
-    ctx.fillStyle = '#161a24';
-    ctx.font = '700 21px "Inter", sans-serif';
-    ctx.fillText('SCAIOM STUDIO', POSTER_W - 88, 1296);
-    ctx.fillStyle = 'rgba(25, 29, 39, 0.45)';
-    ctx.font = '400 18px "PingFang SC", sans-serif';
-    ctx.fillText('流光工坊 · 收藏印记', POSTER_W - 88, 1332);
-    return;
-  }
-
-  // =========================================================================
-  // STYLE 3: 极光沉浸 (Aurora Immersive Frosted Glass)
-  // =========================================================================
-  const auroraBase = ctx.createLinearGradient(0, 0, POSTER_W, POSTER_H);
-  auroraBase.addColorStop(0, deepHex);
-  auroraBase.addColorStop(0.55, '#121628');
-  auroraBase.addColorStop(1, '#090c17');
-  ctx.fillStyle = auroraBase;
-  ctx.fillRect(0, 0, POSTER_W, POSTER_H);
-
-  // Overlapping luminous fluid mesh orbs from album palette
-  const orbs: Array<[number, number, number, string]> = [
-    [POSTER_W * 0.22, POSTER_H * 0.2, 540, withHexAlpha(primaryHex, 'b0')],
-    [POSTER_W * 0.84, POSTER_H * 0.34, 520, withHexAlpha(secondaryHex, 'a4', '#7cb8f7')],
-    [POSTER_W * 0.56, POSTER_H * 0.8, 560, withHexAlpha(highlightHex, '72', '#ffd0e2')],
-    [POSTER_W * 0.16, POSTER_H * 0.78, 420, withHexAlpha(primaryHex, '55')],
-  ];
-  for (const [ox, oy, orad, color] of orbs) {
-    const orbGrad = ctx.createRadialGradient(ox, oy, 20, ox, oy, orad);
-    orbGrad.addColorStop(0, color);
-    orbGrad.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = orbGrad;
-    ctx.fillRect(0, 0, POSTER_W, POSTER_H);
-  }
-
-  // Soft dark veil for effortless white lyric contrast
-  const veil = ctx.createLinearGradient(0, 0, 0, POSTER_H);
-  veil.addColorStop(0, 'rgba(10, 12, 22, 0.22)');
-  veil.addColorStop(0.5, 'rgba(10, 12, 22, 0.36)');
-  veil.addColorStop(1, 'rgba(8, 10, 18, 0.52)');
-  ctx.fillStyle = veil;
-  ctx.fillRect(0, 0, POSTER_W, POSTER_H);
-
-  // Main frosted glass card container
-  const cardX = 68;
-  const cardY = 82;
-  const cardW = POSTER_W - 136;
-  const cardH = POSTER_H - 164;
-
-  ctx.save();
-  ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
-  ctx.shadowBlur = 70;
-  ctx.shadowOffsetY = 26;
-  roundedRectPath(ctx, cardX, cardY, cardW, cardH, 46);
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.088)';
-  ctx.fill();
-  ctx.restore();
-
-  // Inner glass top-light gradient & crisp rim
-  const glassGrad = ctx.createLinearGradient(cardX, cardY, cardX, cardY + cardH);
-  glassGrad.addColorStop(0, 'rgba(255, 255, 255, 0.14)');
-  glassGrad.addColorStop(0.28, 'rgba(255, 255, 255, 0.04)');
-  glassGrad.addColorStop(1, 'rgba(12, 16, 28, 0.24)');
-  roundedRectPath(ctx, cardX, cardY, cardW, cardH, 46);
-  ctx.fillStyle = glassGrad;
-  ctx.fill();
-
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
-  ctx.lineWidth = 2;
-  roundedRectPath(ctx, cardX, cardY, cardW, cardH, 46);
-  ctx.stroke();
-
-  // Hero header inside glass card: rounded artwork + song meta
-  const thumbSize = 248;
-  const thumbX = cardX + 64;
-  const thumbY = cardY + 72;
-
-  ctx.save();
-  ctx.shadowColor = withHexAlpha(primaryHex, '88');
-  ctx.shadowBlur = 46;
-  ctx.shadowOffsetY = 18;
-  roundedRectPath(ctx, thumbX, thumbY, thumbSize, thumbSize, 28);
-  ctx.fillStyle = deepHex;
-  ctx.fill();
-  ctx.restore();
-
-  ctx.save();
-  roundedRectPath(ctx, thumbX, thumbY, thumbSize, thumbSize, 28);
-  ctx.clip();
-  drawCoverCenterCrop(
-    ctx,
-    cover.image,
-    cover.width,
-    cover.height,
-    thumbX,
-    thumbY,
-    thumbSize,
-    thumbSize
-  );
-  ctx.restore();
-
-  ctx.strokeStyle = 'rgba(255,255,255,0.28)';
-  ctx.lineWidth = 2;
-  roundedRectPath(ctx, thumbX, thumbY, thumbSize, thumbSize, 28);
-  ctx.stroke();
-
-  const metaX = thumbX + thumbSize + 44;
-  const metaMaxW = cardX + cardW - 64 - metaX;
-  ctx.textAlign = 'left';
-
-  // Badge pill
-  roundedRectPath(ctx, metaX, thumbY + 12, 224, 40, 20);
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
-  ctx.fill();
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
-  ctx.font = '600 18px "Inter", "PingFang SC", sans-serif';
-  ctx.fillText('✦ SCAIOM AURORA', metaX + 22, thumbY + 38);
-
-  // Song title
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.98)';
-  ctx.font = '700 42px "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif';
-  const heroTitles = wrapCanvasText(ctx, songTitle || '未命名曲目', metaMaxW, 2);
-  let metaY = thumbY + 108;
-  for (const tLine of heroTitles) {
-    ctx.fillText(tLine, metaX, metaY);
-    metaY += 54;
-  }
-
-  // Artist & album
-  ctx.fillStyle = 'rgba(240, 245, 255, 0.78)';
-  ctx.font = '500 26px "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif';
-  const aLine = wrapCanvasText(ctx, artistText || '未知歌手', metaMaxW, 1)[0] || '';
-  ctx.fillText(aLine, metaX, metaY + 6);
-
-  if (albumName) {
-    ctx.fillStyle = 'rgba(232, 240, 255, 0.52)';
-    ctx.font = '400 21px "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif';
-    const albLine = wrapCanvasText(ctx, `《${albumName}》`, metaMaxW, 1)[0] || '';
-    ctx.fillText(albLine, metaX, metaY + 42);
-  }
-
-  // Luminous horizontal hairline inside card
-  const sepY = thumbY + thumbSize + 58;
-  const sepGrad = ctx.createLinearGradient(cardX + 64, sepY, cardX + cardW - 64, sepY);
-  sepGrad.addColorStop(0, 'rgba(255,255,255,0.28)');
-  sepGrad.addColorStop(0.5, withHexAlpha(highlightHex, '88', '#ffd0e2'));
-  sepGrad.addColorStop(1, 'rgba(255,255,255,0.06)');
-  ctx.strokeStyle = sepGrad;
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(cardX + 64, sepY);
-  ctx.lineTo(cardX + cardW - 64, sepY);
-  ctx.stroke();
-
-  // Giant quotation mark accent
-  ctx.fillStyle = withHexAlpha(highlightHex, '55', '#ffd0e2');
-  ctx.font = '700 120px "Georgia", serif';
-  ctx.fillText('“', cardX + 58, sepY + 116);
-
-  // Main luminous lyric block
-  const lineCount = displayLines.length;
-  const fontSize = lineCount <= 2 ? 48 : lineCount === 3 ? 42 : 36;
-  const lineStep = Math.round(fontSize * 1.56);
-  let cursorY = sepY + 150;
-  const textX = cardX + 74;
-  const textMaxW = cardW - 148;
-
-  for (const item of displayLines) {
-    ctx.save();
-    ctx.shadowColor = withHexAlpha(highlightHex, '58', '#ffd0e2');
-    ctx.shadowBlur = 22;
-    ctx.font = `700 ${fontSize}px "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif`;
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.98)';
-    const wrapped = wrapCanvasText(ctx, item.text, textMaxW, 2);
-    for (const seg of wrapped) {
-      ctx.fillText(seg, textX, cursorY);
-      cursorY += lineStep;
-    }
-    ctx.restore();
-
-    if (showTrans && item.trans && item.trans.trim()) {
-      ctx.font = `400 ${Math.round(fontSize * 0.56)}px "Inter", "PingFang SC", sans-serif`;
-      ctx.fillStyle = 'rgba(236, 242, 255, 0.68)';
-      const tWrapped = wrapCanvasText(ctx, item.trans, textMaxW, 1);
-      for (const tSeg of tWrapped) {
-        ctx.fillText(tSeg, textX, cursorY - Math.round(lineStep * 0.24));
-        cursorY += Math.round(fontSize * 0.94);
-      }
-    }
-    cursorY += 16;
-    if (cursorY > cardY + cardH - 150) break;
-  }
-
-  // Bottom bar inside glass card: waveform motif + watermark
-  const footY = cardY + cardH - 72;
-  const waveBars = [14, 26, 40, 22, 34, 46, 28, 18, 36, 24, 16];
-  for (let i = 0; i < waveBars.length; i++) {
-    const bh = waveBars[i];
-    ctx.fillStyle = i % 2 === 0 ? withHexAlpha(highlightHex, 'cc', '#ffd0e2') : 'rgba(255,255,255,0.48)';
-    roundedRectPath(ctx, cardX + 74 + i * 14, footY - bh / 2 - 4, 6, bh, 3);
-    ctx.fill();
-  }
-
-  ctx.textAlign = 'right';
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
-  ctx.font = '600 23px "Inter", "PingFang SC", sans-serif';
-  ctx.fillText('ScaiomMusic · 流光工坊', cardX + cardW - 72, footY - 4);
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
-  ctx.font = '500 18px "Inter", monospace';
-  ctx.fillText(dateStr, cardX + cardW - 72, footY + 26);
+  renderLyricPosterToCanvas(canvas, params);
 }
 
 // ============================================================================
-// Subcomponent 1: Live 60fps FFT Spectrum + EQ Curve Overlay Canvas
+// Subcomponent 0: Unified Pure-GPU Glass Horizontal Fader (Settings-aligned)
+// ============================================================================
+
+const GlassFader: React.FC<{
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  detentValue?: number;
+  detentRadius?: number;
+  accentColor?: string;
+  disabled?: boolean;
+  ariaLabel: string;
+  onChange: (nextValue: number) => void;
+  className?: string;
+}> = ({
+  value,
+  min,
+  max,
+  step = 0.01,
+  detentValue,
+  detentRadius,
+  accentColor = 'var(--accent)',
+  disabled = false,
+  ariaLabel,
+  onChange,
+  className = '',
+}) => {
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const valueRef = useRef(value);
+  const onChangeRef = useRef(onChange);
+  valueRef.current = value;
+  onChangeRef.current = onChange;
+  const [dragging, setDragging] = useState(false);
+
+  const ratio =
+    max > min ? Math.max(0, Math.min(1, (value - min) / (max - min))) : 0;
+  const hasDetent =
+    typeof detentValue === 'number' &&
+    max > min &&
+    detentValue >= min &&
+    detentValue <= max;
+  const detentRatio = hasDetent ? (detentValue - min) / (max - min) : null;
+  const isAtDetent = hasDetent && Math.abs(value - detentValue) <= 1e-4;
+
+  useEffect(() => {
+    const el = trackRef.current;
+    if (!el || disabled) return;
+    const handleWheel = (e: WheelEvent) => {
+      if (e.deltaY === 0) return;
+      e.preventDefault();
+      const fineStep = step > 0 ? step : (max - min) / 20;
+      const delta = e.deltaY < 0 ? fineStep : -fineStep;
+      const next = Math.max(
+        min,
+        Math.min(max, Number((valueRef.current + delta).toFixed(4)))
+      );
+      onChangeRef.current(next);
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, [disabled, min, max, step]);
+
+  const commitFromClientX = useCallback(
+    (clientX: number) => {
+      if (disabled) return;
+      const el = trackRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const norm = Math.max(
+        0,
+        Math.min(1, (clientX - rect.left) / Math.max(1, rect.width))
+      );
+      const raw = min + norm * (max - min);
+      const effectiveDetentRadius =
+        detentRadius ?? (step > 0 ? step * 0.7 : (max - min) * 0.025);
+      if (
+        typeof detentValue === 'number' &&
+        Math.abs(raw - detentValue) <= effectiveDetentRadius
+      ) {
+        onChange(
+          Math.max(min, Math.min(max, Number(detentValue.toFixed(4))))
+        );
+        return;
+      }
+      const snapped =
+        step > 0 ? Math.round((raw - min) / step) * step + min : raw;
+      const clamped = Math.max(min, Math.min(max, Number(snapped.toFixed(4))));
+      onChange(clamped);
+    },
+    [disabled, min, max, step, detentValue, detentRadius, onChange]
+  );
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (disabled) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragging(true);
+    commitFromClientX(e.clientX);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragging || disabled) return;
+    commitFromClientX(e.clientX);
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragging) return;
+    setDragging(false);
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  const handleDoubleClick = () => {
+    if (!disabled && hasDetent && typeof detentValue === 'number') {
+      onChange(Math.max(min, Math.min(max, Number(detentValue.toFixed(4)))));
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (disabled) return;
+    const fineStep = step > 0 ? step : (max - min) / 20;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      onChange(Math.min(max, Number((value + fineStep).toFixed(4))));
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      onChange(Math.max(min, Number((value - fineStep).toFixed(4))));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      onChange(min);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      onChange(max);
+    }
+  };
+
+  const fillStartColor = `color-mix(in srgb, ${accentColor} 64%, transparent)`;
+  const fillGlowColor = `color-mix(in srgb, ${accentColor} 38%, transparent)`;
+  const thumbDragRingColor = `color-mix(in srgb, ${accentColor} 32%, transparent)`;
+
+  return (
+    <div
+      ref={trackRef}
+      role="slider"
+      tabIndex={disabled ? -1 : 0}
+      aria-label={ariaLabel}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={value}
+      aria-disabled={disabled}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+      onDoubleClick={handleDoubleClick}
+      onKeyDown={handleKeyDown}
+      className={`group relative flex h-6 w-full flex-1 select-none items-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+        disabled ? 'cursor-not-allowed opacity-45' : 'cursor-pointer'
+      } ${className}`}
+    >
+      {/* Optical default tick anchor */}
+      {detentRatio !== null && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute top-1/2 z-[5] h-2.5 w-[1.5px] -translate-x-1/2 -translate-y-1/2 rounded-full transition-opacity duration-150"
+          style={{
+            left: `${detentRatio * 100}%`,
+            backgroundColor: isAtDetent
+              ? accentColor
+              : 'var(--text-tertiary)',
+            opacity: isAtDetent ? 0.45 : 0.65,
+          }}
+        />
+      )}
+
+      {/* Recessed glass track well (pure GPU scaleX fill) */}
+      <div
+        className={`relative h-[5px] w-full origin-center overflow-hidden rounded-full border border-[var(--glass-border)] bg-[var(--progress-track)] transition-transform duration-150 ease-lyric ${
+          disabled
+            ? ''
+            : '[@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-y-[1.25]'
+        } ${dragging ? 'scale-y-[1.25]' : ''}`}
+        style={{ boxShadow: CONTROL_WELL_SHADOW }}
+      >
+        <div
+          className="absolute inset-0 origin-left rounded-full will-change-transform"
+          style={{
+            transform: `scaleX(${ratio})`,
+            background: `linear-gradient(90deg, ${fillStartColor} 0%, ${accentColor} 100%)`,
+            boxShadow: ratio > 0.01 ? `0 0 10px ${fillGlowColor}` : 'none',
+          }}
+        />
+      </div>
+
+      {/* Pure GPU translate3d porcelain thumb */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 z-10 overflow-visible"
+      >
+        <div
+          className="h-full w-full will-change-transform"
+          style={{ transform: `translate3d(${ratio * 100}%, 0, 0)` }}
+        >
+          <span
+            className={`absolute left-0 top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border bg-white transition-[transform,box-shadow,border-color] duration-150 ease-lyric ${
+              dragging
+                ? 'scale-[1.20]'
+                : '[@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[1.10]'
+            }`}
+            style={{
+              borderColor: dragging ? accentColor : 'rgba(255, 255, 255, 0.85)',
+              boxShadow: dragging
+                ? `${THUMB_PORCELAIN_SHADOW}, 0 0 0 4px ${thumbDragRingColor}`
+                : `${THUMB_PORCELAIN_SHADOW}, 0 0 10px ${fillGlowColor}`,
+            }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ============================================================================
+// Subcomponent 1: Interactive 60fps FFT + True Biquad Frequency Response Canvas
 // ============================================================================
 
 const RealTimeSpectrumCanvas: React.FC<{
   eqEnabled: boolean;
   eqGains: number[];
+  eqPreampDb: number;
+  masterBypassed: boolean;
   isPlaying: boolean;
   themeMode: 'dark' | 'light';
   accentPalette: [string, string, string, string];
-}> = ({ eqEnabled, eqGains, isPlaying, themeMode, accentPalette }) => {
+  onBandGainChange: (index: number, db: number) => void;
+}> = ({
+  eqEnabled,
+  eqGains,
+  eqPreampDb,
+  masterBypassed,
+  isPlaying,
+  themeMode,
+  accentPalette,
+  onBandGainChange,
+}) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const eqGainsRef = useRef(eqGains);
   const eqEnabledRef = useRef(eqEnabled);
+  const masterBypassedRef = useRef(masterBypassed);
   const isPlayingRef = useRef(isPlaying);
   const paletteRef = useRef(accentPalette);
   const themeRef = useRef(themeMode);
 
+  const dragBandRef = useRef<number | null>(null);
+  const hoverBandRef = useRef<number | null>(null);
+  const [activeBandHud, setActiveBandHud] = useState<{
+    index: number;
+    db: number;
+    xPct: number;
+  } | null>(null);
+  const [limiterRedDb, setLimiterRedDb] = useState(0);
+
   eqGainsRef.current = eqGains;
   eqEnabledRef.current = eqEnabled;
+  masterBypassedRef.current = masterBypassed;
   isPlayingRef.current = isPlaying;
   paletteRef.current = accentPalette;
   themeRef.current = themeMode;
+
+  const mapClientToDb = useCallback((clientY: number, rect: DOMRect): number => {
+    const padY = rect.height * 0.14;
+    const usableH = Math.max(10, rect.height - padY * 2);
+    const norm =
+      1 - Math.max(0, Math.min(1, (clientY - rect.top - padY) / usableH));
+    const rawDb = norm * 24 - 12;
+    if (Math.abs(rawDb) <= 0.42) return 0;
+    return Math.max(-12, Math.min(12, Math.round(rawDb * 2) / 2));
+  }, []);
+
+  const findNearestBand = useCallback(
+    (clientX: number, clientY: number, rect: DOMRect): number | null => {
+      const padX = 20;
+      const usableW = Math.max(20, rect.width - padX * 2);
+      const padY = rect.height * 0.14;
+      const usableH = Math.max(10, rect.height - padY * 2);
+
+      let bestIdx: number | null = null;
+      let bestDistSq = Infinity;
+      const gains = eqGainsRef.current;
+
+      for (let i = 0; i < EQ_FREQUENCIES.length; i++) {
+        const nx = freqToNormX(EQ_FREQUENCIES[i]);
+        const bx = rect.left + padX + nx * usableW;
+        const db = eqEnabledRef.current ? gains[i] ?? 0 : 0;
+        const by = rect.top + padY + (1 - (db + 12) / 24) * usableH;
+        const dx = clientX - bx;
+        const dy = clientY - by;
+        const distSq = dx * dx + dy * dy * 0.55;
+        if (distSq < bestDistSq) {
+          bestDistSq = distSq;
+          bestIdx = i;
+        }
+      }
+      return bestDistSq <= 34 * 34 ? bestIdx : null;
+    },
+    []
+  );
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    let band = findNearestBand(e.clientX, e.clientY, rect);
+    if (band === null) {
+      const padX = 20;
+      const usableW = Math.max(20, rect.width - padX * 2);
+      let nearest = 0;
+      let minDx = Infinity;
+      for (let i = 0; i < EQ_FREQUENCIES.length; i++) {
+        const bx = rect.left + padX + freqToNormX(EQ_FREQUENCIES[i]) * usableW;
+        const dx = Math.abs(e.clientX - bx);
+        if (dx < minDx) {
+          minDx = dx;
+          nearest = i;
+        }
+      }
+      band = nearest;
+    }
+
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragBandRef.current = band;
+    hoverBandRef.current = band;
+    const db = mapClientToDb(e.clientY, rect);
+    onBandGainChange(band, db);
+    setActiveBandHud({
+      index: band,
+      db,
+      xPct: freqToNormX(EQ_FREQUENCIES[band]) * 100,
+    });
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const dragging = dragBandRef.current;
+
+    if (dragging !== null) {
+      const db = mapClientToDb(e.clientY, rect);
+      onBandGainChange(dragging, db);
+      setActiveBandHud({
+        index: dragging,
+        db,
+        xPct: freqToNormX(EQ_FREQUENCIES[dragging]) * 100,
+      });
+      return;
+    }
+
+    const hovered = findNearestBand(e.clientX, e.clientY, rect);
+    hoverBandRef.current = hovered;
+    if (hovered !== null) {
+      setActiveBandHud({
+        index: hovered,
+        db: eqGainsRef.current[hovered] ?? 0,
+        xPct: freqToNormX(EQ_FREQUENCIES[hovered]) * 100,
+      });
+    } else {
+      setActiveBandHud(null);
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (dragBandRef.current !== null) {
+      dragBandRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    }
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const band = findNearestBand(e.clientX, e.clientY, rect);
+    if (band !== null) {
+      onBandGainChange(band, 0);
+      setActiveBandHud({
+        index: band,
+        db: 0,
+        xPct: freqToNormX(EQ_FREQUENCIES[band]) * 100,
+      });
+    }
+  };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -1016,17 +896,33 @@ const RealTimeSpectrumCanvas: React.FC<{
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const BAR_COUNT = 40;
+    const BAR_COUNT = 48;
+    const CURVE_SAMPLES = 128;
+    const LOG_REF_FREQS = [100, 1000, 10000] as const;
     const smoothedBars = new Float32Array(BAR_COUNT);
     const peakCaps = new Float32Array(BAR_COUNT);
-    let rawBins = new Uint8Array(new ArrayBuffer(audioStudio.getFrequencyBinCount()));
+    const peakHoldUntil = new Float64Array(BAR_COUNT);
+    const peakVel = new Float32Array(BAR_COUNT);
+    let rawBins = new Uint8Array(
+      new ArrayBuffer(audioStudio.getFrequencyBinCount())
+    );
+
+    const curveFreqs = new Float32Array(new ArrayBuffer(CURVE_SAMPLES * 4));
+    for (let i = 0; i < CURVE_SAMPLES; i++) {
+      const t = i / (CURVE_SAMPLES - 1);
+      curveFreqs[i] = EQ_FREQ_MIN * Math.pow(EQ_FREQ_MAX / EQ_FREQ_MIN, t);
+    }
+
     let rafId = 0;
+    let smoothedLimiterRed = 0;
+    let lastLimiterHudPerf = 0;
+    let prevNow = performance.now();
 
     const syncSize = () => {
       const rect = canvas.getBoundingClientRect();
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const targetW = Math.max(200, Math.round(rect.width * dpr));
-      const targetH = Math.max(64, Math.round(rect.height * dpr));
+      const targetW = Math.max(240, Math.round(rect.width * dpr));
+      const targetH = Math.max(120, Math.round(rect.height * dpr));
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -1051,38 +947,84 @@ const RealTimeSpectrumCanvas: React.FC<{
       const hasAudioData =
         isPlayingRef.current && audioStudio.readSpectrum(rawBins);
 
-      // Subtle horizontal reference grid (+12 / 0 / -12 dB lines)
+      const nowPerf = performance.now();
+      const rawDt = (nowPerf - prevNow) / 1000;
+      prevNow = nowPerf;
+      const dt = rawDt > 0 ? Math.min(0.05, rawDt) : 1 / 60;
+
+      const instantRed = isPlayingRef.current
+        ? Math.abs(audioStudio.getLimiterReductionDb())
+        : 0;
+      const tauRed = instantRed > smoothedLimiterRed ? 0.03 : 0.18;
+      const kRed = 1 - Math.exp(-dt / tauRed);
+      smoothedLimiterRed += (instantRed - smoothedLimiterRed) * kRed;
+      if (nowPerf - lastLimiterHudPerf > 90) {
+        lastLimiterHudPerf = nowPerf;
+        setLimiterRedDb(Math.round(smoothedLimiterRed * 10) / 10);
+      }
+
       const isLight = themeRef.current === 'light';
-      ctx.strokeStyle = isLight
-        ? 'rgba(20, 30, 56, 0.08)'
-        : 'rgba(255, 255, 255, 0.08)';
+      const padX = 20 * dpr;
+      const usableW = Math.max(10, w - padX * 2);
+      const padY = h * 0.14;
+      const usableH = Math.max(10, h - padY * 2);
+
+      // Subpixel logarithmic vertical reference grid (100 / 1k / 10k Hz)
+      ctx.save();
       ctx.lineWidth = Math.max(1, dpr * 0.75);
-      for (const ratio of [0.22, 0.5, 0.78]) {
-        const gy = Math.round(h * ratio) + 0.5;
+      ctx.setLineDash([2 * dpr, 3 * dpr]);
+      ctx.strokeStyle = isLight
+        ? 'rgba(20, 30, 56, 0.065)'
+        : 'rgba(255, 255, 255, 0.06)';
+      for (const refFreq of LOG_REF_FREQS) {
+        const gx = Math.round(padX + freqToNormX(refFreq) * usableW) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, h);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+
+      // Weighted horizontal reference grid (0dB highlighted, ±12dB subtle)
+      for (const dbLine of [12, 0, -12]) {
+        const alpha = dbLine === 0 ? 0.15 : 0.065;
+        ctx.strokeStyle = isLight
+          ? `rgba(20, 30, 56, ${alpha})`
+          : `rgba(255, 255, 255, ${alpha})`;
+        const norm = (12 - dbLine) / 24;
+        const gy = Math.round(padY + norm * usableH) + 0.5;
         ctx.beginPath();
         ctx.moveTo(0, gy);
         ctx.lineTo(w, gy);
         ctx.stroke();
       }
+      ctx.restore();
 
-      // Compute logarithmic bin mapping across 40 visual bars
-      const padX = 12 * dpr;
-      const usableW = w - padX * 2;
+      // 48-bar live logarithmic FFT spectrum backdrop
       const slotW = usableW / BAR_COUNT;
-      const barW = Math.max(2 * dpr, slotW * 0.56);
-      const maxBarH = h - 14 * dpr;
+      const barW = Math.max(2 * dpr, slotW * 0.52);
+      const maxBarH = h - 18 * dpr;
 
       const cPrimary = paletteRef.current[1] || '#f28ba8';
       const cSecondary = paletteRef.current[2] || '#8ea8ff';
       const cHighlight = paletteRef.current[3] || '#ffd0e2';
 
-      const barGrad = ctx.createLinearGradient(0, h, 0, 8 * dpr);
-      barGrad.addColorStop(0, withHexAlpha(cSecondary, '66', '#8ea8ff'));
-      barGrad.addColorStop(0.55, withHexAlpha(cPrimary, 'cc', '#f28ba8'));
-      barGrad.addColorStop(1, cHighlight);
+      const barGrad = ctx.createLinearGradient(0, h, 0, 10 * dpr);
+      barGrad.addColorStop(0, withHexAlpha(cSecondary, '4f', '#8ea8ff'));
+      barGrad.addColorStop(0.55, withHexAlpha(cPrimary, 'a2', '#f28ba8'));
+      barGrad.addColorStop(1, withHexAlpha(cHighlight, 'c6', '#ffd0e2'));
 
       const minBin = 1;
-      const maxBin = Math.max(minBin + 1, Math.min(binCount - 1, Math.floor(binCount * 0.85)));
+      const maxBin = Math.max(
+        minBin + 1,
+        Math.min(binCount - 1, Math.floor(binCount * 0.85))
+      );
+
+      const kAttack = 1 - Math.exp(-dt / 0.024);
+      const kRelease = 1 - Math.exp(-dt / 0.135);
+      const trailHex = isLight ? cPrimary : cHighlight;
+      const trailStartColor = withHexAlpha(trailHex, '29', '#ffd0e2');
+      const trailEndColor = withHexAlpha(trailHex, '05', '#ffd0e2');
 
       for (let i = 0; i < BAR_COUNT; i++) {
         let targetVal = 0;
@@ -1101,86 +1043,179 @@ const RealTimeSpectrumCanvas: React.FC<{
             count++;
           }
           const avg = count > 0 ? sum / count / 255 : 0;
-          // Gentle perceptual lift for higher frequencies
           const tilt = 0.88 + t0 * 0.32;
           targetVal = Math.min(1, Math.pow(avg * tilt, 1.05));
         }
 
-        // Fast attack, smooth release
-        const attack = targetVal > smoothedBars[i] ? 0.34 : 0.14;
-        smoothedBars[i] += (targetVal - smoothedBars[i]) * attack;
+        const kBar = targetVal > smoothedBars[i] ? kAttack : kRelease;
+        smoothedBars[i] += (targetVal - smoothedBars[i]) * kBar;
         if (smoothedBars[i] < 0.004) smoothedBars[i] = 0;
 
         if (smoothedBars[i] >= peakCaps[i]) {
           peakCaps[i] = smoothedBars[i];
-        } else {
-          peakCaps[i] = Math.max(0, peakCaps[i] - 0.011);
+          peakHoldUntil[i] = nowPerf + 240;
+          peakVel[i] = 0;
+        } else if (nowPerf >= peakHoldUntil[i]) {
+          peakVel[i] += 1.45 * dt;
+          const dropped = Math.max(0, peakCaps[i] - peakVel[i] * dt);
+          if (dropped <= smoothedBars[i]) {
+            peakCaps[i] = smoothedBars[i];
+            peakVel[i] = 0;
+          } else {
+            peakCaps[i] = dropped;
+          }
         }
 
         const val = smoothedBars[i];
-        const barH = Math.max(2.5 * dpr, val * maxBarH);
+        const barH = Math.max(2 * dpr, val * maxBarH);
         const bx = padX + i * slotW + (slotW - barW) / 2;
         const by = h - barH - 4 * dpr;
 
-        ctx.fillStyle = val > 0.01 ? barGrad : isLight ? 'rgba(25,36,62,0.12)' : 'rgba(255,255,255,0.12)';
+        if (peakCaps[i] > val + 0.025 && peakCaps[i] > 0.06) {
+          const capY = h - peakCaps[i] * maxBarH - 7 * dpr;
+          const trailTop = capY + 2 * dpr;
+          if (by > trailTop + 0.5) {
+            const trailGrad = ctx.createLinearGradient(0, capY, 0, by);
+            trailGrad.addColorStop(0, trailStartColor);
+            trailGrad.addColorStop(1, trailEndColor);
+            ctx.fillStyle = trailGrad;
+            ctx.fillRect(bx, trailTop, barW, by - trailTop);
+          }
+        }
+
+        ctx.fillStyle =
+          val > 0.01
+            ? barGrad
+            : isLight
+              ? 'rgba(25,36,62,0.08)'
+              : 'rgba(255,255,255,0.08)';
         roundedRectPath(ctx, bx, by, barW, barH, barW / 2);
         ctx.fill();
 
-        // Luminous floating peak cap when signal active
         if (peakCaps[i] > 0.06) {
           const capY = h - peakCaps[i] * maxBarH - 7 * dpr;
-          ctx.fillStyle = isLight ? cPrimary : cHighlight;
-          ctx.globalAlpha = Math.min(0.9, peakCaps[i] * 1.2);
-          roundedRectPath(ctx, bx, capY, barW, 2.2 * dpr, 1.2 * dpr);
+          ctx.fillStyle = trailHex;
+          ctx.globalAlpha = Math.min(0.88, peakCaps[i] * 1.12);
+          roundedRectPath(ctx, bx, capY, barW, 2 * dpr, 1 * dpr);
           ctx.fill();
           ctx.globalAlpha = 1;
         }
       }
 
-      // Overlay smooth 10-band EQ Frequency Response Curve
-      const gains = eqGainsRef.current;
+      // True stacked BiquadFilterNode frequency response curve
       const enabled = eqEnabledRef.current;
-      const pts: Array<{ x: number; y: number }> = gains.map((g, idx) => {
-        const px = padX + ((idx + 0.5) / 10) * usableW;
-        const effectiveDb = enabled ? g : 0;
-        const norm = 0.5 - (effectiveDb / 12) * 0.34;
-        return { x: px, y: h * norm };
-      });
+      const bypassed = masterBypassedRef.current;
+      const liveEqActive = enabled && !bypassed;
+      const responseDb = audioStudio.getEqFrequencyResponse(curveFreqs);
+      const zeroY = padY + 0.5 * usableH;
 
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(pts[0].x, pts[0].y);
-      for (let i = 0; i < pts.length - 1; i++) {
-        const p0 = pts[i];
-        const p1 = pts[i + 1];
-        const midX = (p0.x + p1.x) / 2;
-        ctx.bezierCurveTo(midX, p0.y, midX, p1.y, p1.x, p1.y);
+      for (let i = 0; i < CURVE_SAMPLES; i++) {
+        const t = i / (CURVE_SAMPLES - 1);
+        const px = padX + t * usableW;
+        const db = enabled ? Math.max(-15, Math.min(15, responseDb[i])) : 0;
+        const py = padY + (1 - (db + 12) / 24) * usableH;
+        const clampedY = Math.max(4 * dpr, Math.min(h - 4 * dpr, py));
+        if (i === 0) ctx.moveTo(px, clampedY);
+        else ctx.lineTo(px, clampedY);
       }
 
-      ctx.strokeStyle = enabled
+      if (enabled) {
+        ctx.save();
+        ctx.lineTo(padX + usableW, zeroY);
+        ctx.lineTo(padX, zeroY);
+        ctx.closePath();
+        const areaGrad = ctx.createLinearGradient(0, padY, 0, padY + usableH);
+        const peakAlpha = bypassed ? '16' : '42';
+        const midAlpha = bypassed ? '04' : '08';
+        areaGrad.addColorStop(0, withHexAlpha(cPrimary, peakAlpha, '#f28ba8'));
+        areaGrad.addColorStop(0.5, withHexAlpha(cPrimary, midAlpha, '#f28ba8'));
+        areaGrad.addColorStop(1, withHexAlpha(cSecondary, peakAlpha, '#8ea8ff'));
+        ctx.fillStyle = areaGrad;
+        ctx.fill();
+        ctx.restore();
+      }
+
+      ctx.strokeStyle = liveEqActive
         ? isLight
           ? cPrimary
-          : 'rgba(255, 255, 255, 0.88)'
-        : isLight
-          ? 'rgba(25, 36, 62, 0.28)'
-          : 'rgba(255, 255, 255, 0.26)';
-      ctx.lineWidth = enabled ? 2 * dpr : 1.3 * dpr;
-      if (!enabled) ctx.setLineDash([4 * dpr, 4 * dpr]);
-      ctx.stroke();
-
-      // Subtle glowing control dots at each frequency band
-      ctx.setLineDash([]);
-      for (const pt of pts) {
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, (enabled ? 3.2 : 2.1) * dpr, 0, Math.PI * 2);
-        ctx.fillStyle = enabled
+          : 'rgba(255, 255, 255, 0.94)'
+        : enabled && bypassed
           ? isLight
-            ? cPrimary
-            : '#ffffff'
+            ? withHexAlpha(cPrimary, '80', '#f28ba8')
+            : 'rgba(255, 255, 255, 0.46)'
           : isLight
-            ? 'rgba(25,36,62,0.32)'
-            : 'rgba(255,255,255,0.35)';
+            ? 'rgba(25, 36, 62, 0.28)'
+            : 'rgba(255, 255, 255, 0.28)';
+      ctx.lineWidth = liveEqActive
+        ? 2.2 * dpr
+        : enabled && bypassed
+          ? 1.75 * dpr
+          : 1.3 * dpr;
+      if (!liveEqActive) {
+        ctx.setLineDash(
+          enabled && bypassed ? [5 * dpr, 4 * dpr] : [4 * dpr, 4 * dpr]
+        );
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // 10 interactive draggable control handles
+      const gains = eqGainsRef.current;
+      const draggingIdx = dragBandRef.current;
+      const hoveredIdx = hoverBandRef.current;
+
+      for (let i = 0; i < EQ_FREQUENCIES.length; i++) {
+        const nx = freqToNormX(EQ_FREQUENCIES[i]);
+        const px = padX + nx * usableW;
+        const db = enabled ? gains[i] ?? 0 : 0;
+        const py = padY + (1 - (db + 12) / 24) * usableH;
+        const isActive = draggingIdx === i || hoveredIdx === i;
+
+        if (isActive) {
+          ctx.beginPath();
+          ctx.moveTo(px, padY);
+          ctx.lineTo(px, padY + usableH);
+          ctx.strokeStyle = withHexAlpha(cHighlight, '44', '#ffd0e2');
+          ctx.lineWidth = 1 * dpr;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(px, py, 9.5 * dpr, 0, Math.PI * 2);
+          ctx.fillStyle = withHexAlpha(cPrimary, '38', '#f28ba8');
+          ctx.fill();
+        }
+
+        ctx.beginPath();
+        ctx.arc(
+          px,
+          py,
+          (isActive ? 5.2 : liveEqActive ? 4.0 : enabled && bypassed ? 3.2 : 2.6) *
+            dpr,
+          0,
+          Math.PI * 2
+        );
+        ctx.fillStyle = isActive
+          ? cPrimary
+          : liveEqActive
+            ? isLight
+              ? cPrimary
+              : '#ffffff'
+            : enabled && bypassed
+              ? isLight
+                ? withHexAlpha(cPrimary, '66', '#f28ba8')
+                : 'rgba(255,255,255,0.46)'
+              : isLight
+                ? 'rgba(25,36,62,0.35)'
+                : 'rgba(255,255,255,0.38)';
         ctx.fill();
+
+        if (liveEqActive || isActive || (enabled && bypassed)) {
+          ctx.strokeStyle = isLight ? '#ffffff' : 'rgba(10,14,26,0.75)';
+          ctx.lineWidth = (bypassed && !isActive ? 1.15 : 1.5) * dpr;
+          ctx.stroke();
+        }
       }
       ctx.restore();
 
@@ -1194,33 +1229,114 @@ const RealTimeSpectrumCanvas: React.FC<{
     };
   }, []);
 
+  const clipPct = Math.min(100, (limiterRedDb / 12) * 100);
+  const isLimiting = limiterRedDb >= 0.3;
+
   return (
     <div
-      className="relative h-[80px] w-full overflow-hidden rounded-2xl border border-[var(--glass-border)]"
+      className="relative h-[176px] w-full overflow-hidden rounded-[14px] border border-[var(--glass-border)] sm:h-[200px]"
       style={{
         background:
           themeMode === 'light'
-            ? 'rgba(24, 34, 60, 0.035)'
+            ? 'var(--glass-bg-inset)'
             : 'rgba(8, 11, 20, 0.42)',
+        boxShadow: CONTROL_WELL_SHADOW,
       }}
     >
       <canvas
         ref={canvasRef}
-        className="h-full w-full block"
-        aria-label="实时音频频谱与均衡器响应曲线"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onPointerLeave={() => {
+          if (dragBandRef.current === null) {
+            hoverBandRef.current = null;
+            setActiveBandHud(null);
+          }
+        }}
+        onDoubleClick={handleDoubleClick}
+        className="block h-full w-full cursor-crosshair touch-none"
+        aria-label="可拖拽 10 段真实频响曲线与实时频谱画布"
       />
-      <div className="pointer-events-none absolute left-2.5 top-1.5 flex items-center gap-2 text-[10px] text-[var(--text-tertiary)]">
-        <span className="inline-flex items-center gap-1">
+
+      {/* Top-left live status & drag HUD */}
+      <div className="pointer-events-none absolute left-3.5 top-2.5 flex items-center gap-2.5 text-[10.5px] text-[var(--text-tertiary)]">
+        <span className="inline-flex items-center gap-1.5">
           <span
             className={`h-1.5 w-1.5 rounded-full ${
-              isPlaying ? 'animate-pulse bg-[var(--accent)]' : 'bg-[var(--text-muted)]'
+              masterBypassed
+                ? 'bg-[var(--tone-warn-fg)]'
+                : isPlaying
+                  ? 'animate-pulse bg-[var(--accent)]'
+                  : 'bg-[var(--text-muted)]'
             }`}
           />
-          {isPlaying ? '实时频域分析 · 60fps' : '播放音乐后呈现实时频谱'}
+          {masterBypassed
+            ? 'A/B 原声直通 · 虚线为曲线记忆'
+            : isPlaying
+              ? '实时 Biquad 频响'
+              : '拖拽画布节点雕刻曲线'}
         </span>
+        {activeBandHud && (
+          <span className="rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[var(--accent-ink)]">
+            {EQ_LABELS[activeBandHud.index]}Hz · {formatDb(activeBandHud.db)} dB
+          </span>
+        )}
       </div>
-      <div className="pointer-events-none absolute right-2.5 top-1.5 font-mono text-[9.5px] text-[var(--text-tertiary)] opacity-75">
-        +12 / 0 / -12 dB
+
+      {/* Top-right anti-clipping limiter + auto preamp headroom readout */}
+      <div
+        className="pointer-events-none absolute right-3.5 top-2.5 flex items-center gap-2"
+        title="EQ 自动前置余量补偿与安全软限幅器实时防削波读数"
+      >
+        <div
+          className="flex items-center gap-1.5 rounded-full border border-[var(--glass-border)] px-2.5 py-0.5 backdrop-blur-md"
+          style={{ background: 'var(--glass-popover-bg)' }}
+        >
+          {!masterBypassed && eqPreampDb < -0.2 && (
+            <>
+              <span className="font-mono text-[10px] font-medium tabular-nums text-[var(--accent-secondary)]">
+                余量 {eqPreampDb.toFixed(1)}dB
+              </span>
+              <span
+                aria-hidden="true"
+                className="h-2.5 w-px bg-[var(--glass-border-strong)]"
+              />
+            </>
+          )}
+          <span
+            className={`h-1.5 w-1.5 rounded-full transition-colors ${
+              isLimiting
+                ? 'bg-[var(--tone-warn-fg)]'
+                : 'bg-[var(--tone-ok-fg)] opacity-80'
+            }`}
+          />
+          <span className="text-[10px] text-[var(--text-tertiary)]">防削波</span>
+          <div className="relative h-1.5 w-12 overflow-hidden rounded-full bg-[var(--progress-track)]">
+            <div
+              className="h-full w-full origin-left rounded-full transition-transform duration-75 will-change-transform"
+              style={{
+                transform: `scaleX(${Math.max(isLimiting ? 0.08 : 0, clipPct / 100)})`,
+                background:
+                  limiterRedDb > 4
+                    ? 'linear-gradient(90deg, var(--tone-warn-fg), var(--tone-err-fg))'
+                    : 'linear-gradient(90deg, var(--tone-ok-fg), var(--tone-warn-fg))',
+              }}
+            />
+          </div>
+          <span
+            className={`w-10 text-right font-mono text-[10px] tabular-nums ${
+              isLimiting ? SETTINGS_TONE.warn.fg : 'text-[var(--text-tertiary)]'
+            }`}
+          >
+            {isLimiting ? `-${limiterRedDb.toFixed(1)}` : '0.0'}dB
+          </span>
+        </div>
+      </div>
+
+      <div className="pointer-events-none absolute bottom-2 right-3.5 font-mono text-[9.5px] text-[var(--text-tertiary)] opacity-75">
+        20Hz — 20kHz · 双击节点归零
       </div>
     </div>
   );
@@ -1230,23 +1346,56 @@ const RealTimeSpectrumCanvas: React.FC<{
 // Subcomponent 2: Precision Vertical EQ Fader (-12dB ~ +12dB)
 // ============================================================================
 
+const EQ_VERTICAL_RULER_TICKS = [
+  { top: 0, kind: 'major' },
+  { top: 12.5, kind: 'minor' },
+  { top: 25, kind: 'major' },
+  { top: 37.5, kind: 'minor' },
+  { top: 50, kind: 'zero' },
+  { top: 62.5, kind: 'minor' },
+  { top: 75, kind: 'major' },
+  { top: 87.5, kind: 'minor' },
+  { top: 100, kind: 'major' },
+] as const;
+
 const EqVerticalSlider: React.FC<{
-  index: number;
   label: string;
   gain: number;
   enabled: boolean;
   onChange: (db: number) => void;
 }> = ({ label, gain, enabled, onChange }) => {
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const gainRef = useRef(gain);
+  const onChangeRef = useRef(onChange);
+  gainRef.current = gain;
+  onChangeRef.current = onChange;
   const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    const el = trackRef.current;
+    if (!el) return;
+    const handleWheel = (e: WheelEvent) => {
+      if (e.deltaY === 0) return;
+      e.preventDefault();
+      const step = e.deltaY < 0 ? 0.5 : -0.5;
+      onChangeRef.current(Math.max(-12, Math.min(12, gainRef.current + step)));
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, []);
 
   const updateFromClientY = useCallback(
     (clientY: number) => {
       const el = trackRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
-      const ratio = 1 - Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+      const ratio =
+        1 - Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
       const rawDb = ratio * 24 - 12;
+      if (Math.abs(rawDb) <= 0.42) {
+        onChange(0);
+        return;
+      }
       const stepped = Math.round(rawDb * 2) / 2;
       onChange(Math.max(-12, Math.min(12, stepped)));
     },
@@ -1292,17 +1441,22 @@ const EqVerticalSlider: React.FC<{
     }
   };
 
-  const percentFromBottom = ((gain + 12) / 24) * 100;
+  const topPercent = (1 - (gain + 12) / 24) * 100;
   const isPositive = gain > 0.05;
   const isNegative = gain < -0.05;
-  const fillBottom = isPositive ? 50 : percentFromBottom;
-  const fillHeight = Math.abs(percentFromBottom - 50);
+  const isZero = !isPositive && !isNegative;
+  const posScaleY = isPositive ? Math.min(1, gain / 12) : 0;
+  const negScaleY = isNegative ? Math.min(1, -gain / 12) : 0;
+  const activeThumbAccent = isPositive
+    ? 'var(--accent)'
+    : isNegative
+      ? 'var(--accent-secondary)'
+      : 'var(--glass-border-strong)';
 
   return (
     <div className="flex flex-col items-center gap-1.5 select-none">
-      {/* Live dB readout */}
       <span
-        className={`tabular-nums text-[10.5px] font-medium transition-colors ${
+        className={`font-mono text-[10.5px] font-medium tabular-nums transition-colors ${
           !enabled
             ? 'text-[var(--text-muted)]'
             : isPositive
@@ -1315,7 +1469,6 @@ const EqVerticalSlider: React.FC<{
         {formatDb(gain)}
       </span>
 
-      {/* Interactive vertical fader channel */}
       <div
         ref={trackRef}
         role="slider"
@@ -1330,70 +1483,147 @@ const EqVerticalSlider: React.FC<{
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
         onDoubleClick={() => onChange(0)}
-        onWheel={(e) => {
-          e.preventDefault();
-          const step = e.deltaY < 0 ? 0.5 : -0.5;
-          onChange(Math.max(-12, Math.min(12, gain + step)));
-        }}
         onKeyDown={handleKeyDown}
         title="拖动调节，滚轮微调，双击归零"
-        className="group relative flex h-[132px] w-7 cursor-ns-resize items-center justify-center rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+        className="group relative flex h-[154px] w-8 cursor-ns-resize items-center justify-center rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
       >
-        {/* Rail background */}
-        <div className="relative h-[120px] w-[5px] rounded-full bg-[var(--progress-track)]">
-          {/* Center 0dB tick mark */}
+        <div
+          className="relative h-[138px] w-[5px] rounded-full bg-[var(--progress-track)]"
+          style={{ boxShadow: CONTROL_WELL_SHADOW }}
+        >
+          {/* Symmetric subpixel stepped micro-ruler outside track */}
+          {EQ_VERTICAL_RULER_TICKS.map((tick) => {
+            const isZeroTick = tick.kind === 'zero';
+            const isMinorTick = tick.kind === 'minor';
+            const widthClass = isZeroTick
+              ? 'w-[4.5px]'
+              : isMinorTick
+                ? 'w-[1.5px]'
+                : 'w-[3px]';
+            const opacityClass = isZeroTick
+              ? enabled && isZero
+                ? 'opacity-100'
+                : 'opacity-80'
+              : isMinorTick
+                ? 'opacity-45'
+                : 'opacity-70';
+            const tickColor =
+              isZeroTick && enabled && isZero
+                ? 'var(--accent)'
+                : 'color-mix(in srgb, var(--text-tertiary) 55%, var(--glass-border-strong))';
+            const tickGlow =
+              isZeroTick && enabled && isZero
+                ? '0 0 5px var(--accent-glow)'
+                : undefined;
+
+            return (
+              <React.Fragment key={tick.top}>
+                <span
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute right-[calc(100%+3px)] h-px rounded-full transition-[background-color,box-shadow,opacity] duration-150 ${widthClass} ${opacityClass}`}
+                  style={{
+                    top: `${tick.top}%`,
+                    transform: 'translateY(-0.5px)',
+                    backgroundColor: tickColor,
+                    boxShadow: tickGlow,
+                  }}
+                />
+                <span
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute left-[calc(100%+3px)] h-px rounded-full transition-[background-color,box-shadow,opacity] duration-150 ${widthClass} ${opacityClass}`}
+                  style={{
+                    top: `${tick.top}%`,
+                    transform: 'translateY(-0.5px)',
+                    backgroundColor: tickColor,
+                    boxShadow: tickGlow,
+                  }}
+                />
+              </React.Fragment>
+            );
+          })}
+
+          {/* Pure GPU scaleY positive fill */}
           <span
             aria-hidden="true"
-            className="pointer-events-none absolute left-1/2 top-1/2 h-[1.5px] w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--glass-border-strong)]"
-          />
-
-          {/* Center-origin bidirectional gain bar */}
-          {fillHeight > 0.3 && (
-            <span
-              aria-hidden="true"
-              className="pointer-events-none absolute left-0 right-0 rounded-full transition-opacity"
-              style={{
-                bottom: `${fillBottom}%`,
-                height: `${fillHeight}%`,
-                opacity: enabled ? 1 : 0.32,
-                background: isPositive
-                  ? 'linear-gradient(180deg, var(--accent) 0%, var(--accent-glow) 100%)'
-                  : 'linear-gradient(180deg, var(--accent-secondary) 0%, rgba(142,168,255,0.45) 100%)',
-                boxShadow: enabled
-                  ? isPositive
-                    ? '0 0 10px var(--accent-glow)'
-                    : '0 0 10px rgba(142,168,255,0.38)'
-                  : 'none',
-              }}
-            />
-          )}
-
-          {/* Luminous fader thumb */}
-          <span
-            aria-hidden="true"
-            className={`pointer-events-none absolute left-1/2 h-3.5 w-3.5 -translate-x-1/2 translate-y-1/2 rounded-full border transition-transform ${
-              dragging ? 'scale-125' : 'group-hover:scale-110'
-            }`}
+            className="pointer-events-none absolute bottom-1/2 left-0 right-0 top-0 origin-bottom rounded-t-full transition-opacity will-change-transform"
             style={{
-              bottom: `${percentFromBottom}%`,
-              background: enabled ? '#ffffff' : 'var(--glass-bg-active)',
-              borderColor: enabled
-                ? isPositive
-                  ? 'var(--accent)'
-                  : isNegative
-                    ? 'var(--accent-secondary)'
-                    : 'var(--glass-border-strong)'
-                : 'var(--glass-border-strong)',
-              boxShadow: enabled
-                ? '0 2px 10px rgba(0,0,0,0.35), 0 0 0 2px rgba(255,255,255,0.22)'
-                : '0 1px 4px rgba(0,0,0,0.25)',
+              transform: `scaleY(${posScaleY})`,
+              opacity: isPositive ? (enabled ? 1 : 0.32) : 0,
+              background:
+                'linear-gradient(180deg, var(--accent) 0%, color-mix(in srgb, var(--accent) 58%, transparent) 100%)',
+              boxShadow:
+                enabled && isPositive ? '0 0 10px var(--accent-glow)' : 'none',
             }}
           />
+
+          {/* Pure GPU scaleY negative fill */}
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute bottom-0 left-0 right-0 top-1/2 origin-top rounded-b-full transition-opacity will-change-transform"
+            style={{
+              transform: `scaleY(${negScaleY})`,
+              opacity: isNegative ? (enabled ? 1 : 0.32) : 0,
+              background:
+                'linear-gradient(180deg, color-mix(in srgb, var(--accent-secondary) 55%, transparent) 0%, var(--accent-secondary) 100%)',
+              boxShadow:
+                enabled && isNegative
+                  ? '0 0 10px color-mix(in srgb, var(--accent-secondary) 40%, transparent)'
+                  : 'none',
+            }}
+          />
+
+          {/* Pure GPU translate3d porcelain fader cap */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 overflow-visible"
+          >
+            <div
+              className="h-full w-full will-change-transform"
+              style={{ transform: `translate3d(0, ${topPercent}%, 0)` }}
+            >
+              <span
+                className={`absolute left-1/2 top-0 flex h-[12px] w-[20px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-[5px] border transition-[transform,box-shadow,border-color,opacity] duration-150 ease-lyric ${
+                  dragging
+                    ? 'scale-[1.14]'
+                    : '[@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[1.07]'
+                } ${enabled ? 'opacity-100' : 'opacity-65'}`}
+                style={{
+                  background:
+                    'linear-gradient(180deg, rgba(255,255,255,0.99) 0%, rgba(235,240,249,0.94) 50%, rgba(212,221,238,0.97) 100%)',
+                  borderColor:
+                    enabled && !isZero
+                      ? `color-mix(in srgb, ${activeThumbAccent} 55%, rgba(15,23,42,0.22))`
+                      : 'rgba(15, 23, 42, 0.18)',
+                  boxShadow: dragging
+                    ? `${THUMB_PORCELAIN_SHADOW}, 0 0 0 3px color-mix(in srgb, ${activeThumbAccent} 28%, transparent)`
+                    : THUMB_PORCELAIN_SHADOW,
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  className="h-[1.5px] w-2.5 rounded-full transition-[background-color,box-shadow] duration-150"
+                  style={{
+                    backgroundColor:
+                      enabled && isPositive
+                        ? 'var(--accent)'
+                        : enabled && isNegative
+                          ? 'var(--accent-secondary)'
+                          : 'rgba(71, 85, 105, 0.52)',
+                    boxShadow:
+                      enabled && isPositive
+                        ? '0 0 5px var(--accent-glow)'
+                        : enabled && isNegative
+                          ? '0 0 5px color-mix(in srgb, var(--accent-secondary) 55%, transparent)'
+                          : 'none',
+                  }}
+                />
+              </span>
+            </div>
+          </div>
         </div>
       </div>
 
-      {/* Frequency label */}
-      <span className="font-mono text-[10.5px] font-medium text-[var(--text-secondary)]">
+      <span className="font-mono text-[10.5px] font-medium tabular-nums text-[var(--text-secondary)]">
         {label}
       </span>
     </div>
@@ -1401,7 +1631,183 @@ const EqVerticalSlider: React.FC<{
 };
 
 // ============================================================================
-// Subcomponent 3: Ambient Track Icon Helper
+// Subcomponent 3: Live Phase/Pulse-Driven Ambient Audio-Visual Strip
+// ============================================================================
+
+const AmbientVisualizerCanvas: React.FC<{
+  trackId: AmbientTrackId;
+  accentHex: string;
+  active: boolean;
+  themeMode: 'dark' | 'light';
+  reducedMotion: boolean;
+}> = ({ trackId, accentHex, active, themeMode, reducedMotion }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const sync = () => {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const tw = Math.max(120, Math.round(rect.width * dpr));
+      const th = Math.max(24, Math.round(rect.height * dpr));
+      if (canvas.width !== tw || canvas.height !== th) {
+        canvas.width = tw;
+        canvas.height = th;
+      }
+    };
+    sync();
+
+    if (!active || reducedMotion) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const midY = canvas.height * 0.5;
+      ctx.strokeStyle = active
+        ? withHexAlpha(accentHex, '88', accentHex)
+        : themeMode === 'light'
+          ? 'rgba(22, 33, 58, 0.14)'
+          : 'rgba(255, 255, 255, 0.13)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(0, midY);
+      ctx.lineTo(canvas.width, midY);
+      ctx.stroke();
+      return;
+    }
+
+    let rafId = 0;
+    const draw = () => {
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.clearRect(0, 0, w, h);
+
+      const telemetry = audioStudio.getAmbientTelemetry()[trackId];
+      const level = Math.max(0.15, telemetry.level);
+      const pulse = telemetry.pulse;
+      const phase = telemetry.phase;
+      const midY = h * 0.5;
+
+      if (trackId === 'ocean') {
+        for (let layer = 0; layer < 2; layer++) {
+          ctx.beginPath();
+          const amp = (h * 0.24 + h * 0.16 * Math.sin(phase + layer)) * level;
+          for (let x = 0; x <= w; x += 6) {
+            const u = x / Math.max(1, w);
+            const y =
+              midY +
+              Math.sin(
+                u * Math.PI * (2.6 + layer * 1.1) + phase * (1 + layer * 0.5)
+              ) *
+                amp;
+            if (x === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.strokeStyle = withHexAlpha(
+            accentHex,
+            layer === 0 ? 'cc' : '55',
+            accentHex
+          );
+          ctx.lineWidth = layer === 0 ? 2 : 1.3;
+          ctx.stroke();
+        }
+      } else if (trackId === 'rain') {
+        ctx.strokeStyle = withHexAlpha(accentHex, '70', accentHex);
+        ctx.lineWidth = 1.4;
+        const drops = 5;
+        for (let i = 0; i < drops; i++) {
+          const cx = ((i + 0.5) / drops) * w;
+          const localPhase = (phase * 0.7 + i * 1.3) % (Math.PI * 2);
+          const norm = localPhase / (Math.PI * 2);
+          const r = 4 + norm * (h * 0.75 + pulse * 10);
+          ctx.globalAlpha = Math.max(0, (1 - norm) * 0.75 * level);
+          ctx.beginPath();
+          ctx.ellipse(cx, midY, r * 1.4, r * 0.38, 0, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+        if (pulse > 0.08) {
+          const glow = ctx.createRadialGradient(
+            w * 0.5,
+            midY,
+            2,
+            w * 0.5,
+            midY,
+            w * 0.4
+          );
+          glow.addColorStop(0, withHexAlpha(accentHex, '66', accentHex));
+          glow.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.fillStyle = glow;
+          ctx.fillRect(0, 0, w, h);
+        }
+      } else if (trackId === 'fireplace') {
+        const barCount = 24;
+        const slot = w / barCount;
+        for (let i = 0; i < barCount; i++) {
+          const u = i / (barCount - 1);
+          const centerBell = Math.sin(u * Math.PI);
+          const flicker =
+            0.35 +
+            0.45 * Math.abs(Math.sin(phase * 2.2 + i * 0.9)) +
+            pulse * 0.65 * Math.abs(Math.cos(i * 1.7 + phase * 5));
+          const bh = Math.max(3, h * 0.85 * centerBell * flicker * level);
+          ctx.fillStyle = withHexAlpha(
+            accentHex,
+            pulse > 0.25 && i % 3 === 0 ? 'ee' : '88',
+            accentHex
+          );
+          roundedRectPath(
+            ctx,
+            i * slot + slot * 0.22,
+            h - bh,
+            Math.max(2, slot * 0.54),
+            bh,
+            2
+          );
+          ctx.fill();
+        }
+      } else {
+        ctx.beginPath();
+        for (let x = 0; x <= w; x += 4) {
+          const u = x / Math.max(1, w);
+          const groove =
+            Math.sin(u * Math.PI * 12 + phase * 3) * (h * 0.14 * level) +
+            Math.sin(u * Math.PI * 2 + phase) * (h * 0.18 * level);
+          const popSpike =
+            pulse > 0.15 && Math.abs(u - 0.5 - Math.sin(phase) * 0.25) < 0.04
+              ? (Math.random() - 0.5) * h * 0.7 * pulse
+              : 0;
+          const y = midY + groove + popSpike;
+          if (x === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = withHexAlpha(accentHex, 'cc', accentHex);
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+
+      rafId = window.requestAnimationFrame(draw);
+    };
+
+    rafId = window.requestAnimationFrame(draw);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [trackId, accentHex, active, themeMode, reducedMotion]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      aria-hidden="true"
+      className="h-7 w-full rounded-[10px] border border-[var(--glass-border)] bg-[var(--glass-bg-inset)]"
+      style={{ boxShadow: CONTROL_WELL_SHADOW }}
+    />
+  );
+};
+
+// ============================================================================
+// Subcomponent 4: Ambient Track Icon Helper
 // ============================================================================
 
 const AmbientTrackIcon: React.FC<{ id: AmbientTrackId; className?: string }> = ({
@@ -1428,9 +1834,8 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
   open,
   onClose,
 }) => {
-  const prefersReducedMotion = useReducedMotion();
+  const prefersReducedMotion = useAppReducedMotion();
 
-  // Reactive subscriptions to audioStudio & listeningStats
   const studio = useSyncExternalStore(
     audioStudio.subscribe,
     audioStudio.getSnapshot,
@@ -1441,9 +1846,15 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
     listeningStats.getSnapshot,
     listeningStats.getSnapshot
   );
+  const syncSnap = useSyncExternalStore(
+    cloudSync.subscribe,
+    cloudSync.getSnapshot,
+    cloudSync.getSnapshot
+  );
 
   // Player store slices
   const currentSong = usePlayerStore((s) => s.currentSong);
+  const durationMs = usePlayerStore((s) => s.durationMs);
   const isPlaying = usePlayerStore((s) => s.isPlaying);
   const currentLyrics = usePlayerStore((s) => s.currentLyrics);
   const accentPalette = usePlayerStore((s) => s.accentPalette);
@@ -1451,27 +1862,75 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
   const setThemeMode = usePlayerStore((s) => s.setThemeMode);
   const bgIntensity = usePlayerStore((s) => s.bgIntensity);
   const setBgIntensity = usePlayerStore((s) => s.setBgIntensity);
-  const bgBlur = usePlayerStore((s) => s.bgBlur);
   const setBgBlur = usePlayerStore((s) => s.setBgBlur);
   const setLyricsOpen = usePlayerStore((s) => s.setLyricsOpen);
   const playQueue = usePlayerStore((s) => s.playQueue);
   const playOrResume = usePlayerStore((s) => s.playOrResume);
   const openArtist = usePlayerStore((s) => s.openArtist);
+
+  // Playback & Sleep Timer slices
+  const crossfadeSec = usePlayerStore((s) => s.crossfadeSec);
+  const setCrossfadeSec = usePlayerStore((s) => s.setCrossfadeSec);
+  const playbackRate = usePlayerStore((s) => s.playbackRate);
+  const setPlaybackRate = usePlayerStore((s) => s.setPlaybackRate);
+  const preservesPitch = usePlayerStore((s) => s.preservesPitch);
+  const setPreservesPitch = usePlayerStore((s) => s.setPreservesPitch);
   const sleepTimerEndAt = usePlayerStore((s) => s.sleepTimerEndAt);
   const sleepTimerAfterCurrent = usePlayerStore((s) => s.sleepTimerAfterCurrent);
+  const sleepTimerKeepAmbient = usePlayerStore((s) => s.sleepTimerKeepAmbient);
   const setSleepTimerMinutes = usePlayerStore((s) => s.setSleepTimerMinutes);
   const setSleepTimerAfterCurrent = usePlayerStore(
     (s) => s.setSleepTimerAfterCurrent
   );
+  const setSleepTimerKeepAmbient = usePlayerStore(
+    (s) => s.setSleepTimerKeepAmbient
+  );
   const clearSleepTimer = usePlayerStore((s) => s.clearSleepTimer);
 
+  // Poster Seed Lines
+  const posterSeedLines = usePlayerStore((s) => s.posterSeedLines);
+  const setPosterSeedLines = usePlayerStore((s) => s.setPosterSeedLines);
+
+  // Top-level Tab & Secondary Tuning Workbench Subview (remembers active subview)
   const [activeTab, setActiveTab] = useState<StudioTabId>('eq');
+  const [tabDirection, setTabDirection] = useState<1 | -1>(1);
+  const [tuningSubview, setTuningSubview] = useState<TuningSubviewId>('concert');
+  const [subviewDirection, setSubviewDirection] = useState<1 | -1>(1);
+
   const [fmLaunching, setFmLaunching] = useState(false);
   const [nowTs, setNowTs] = useState(() => Date.now());
-  const [confirmResetStats, setConfirmResetStats] = useState(false);
+  const [annualReportOpen, setAnnualReportOpen] = useState(false);
+
+  // Custom EQ Preset save input state
+  const [savingEqPreset, setSavingEqPreset] = useState(false);
+  const [customEqName, setCustomEqName] = useState('');
+
+  // Custom Sleep Timer minutes input & progress tracking
+  const [customSleepMinutes, setCustomSleepMinutes] = useState('25');
+  const [selectedSleepPresetMin, setSelectedSleepPresetMin] = useState<
+    number | null
+  >(null);
+  const [sleepTotalSpanMs, setSleepTotalSpanMs] = useState<number>(0);
+
+  // Master A/B Original Audio Compare momentary-hold (>220ms) & EQ preset rail refs
+  const [abMomentaryHolding, setAbMomentaryHolding] = useState(false);
+  const abWasBypassedBeforePressRef = useRef<boolean>(false);
+  const abHoldActivatedRef = useRef<boolean>(false);
+  const abHoldTimerRef = useRef<number | null>(null);
+  const eqPresetRailRef = useRef<HTMLDivElement | null>(null);
+  const [eqPresetRailFade, setEqPresetRailFade] = useState<{
+    left: boolean;
+    right: boolean;
+  }>({ left: false, right: false });
+
+  // Live Loudness readout
+  const [loudnessReadout, setLoudnessReadout] = useState(() =>
+    audioStudio.getLoudnessReadout()
+  );
 
   // Poster Studio State (Tab 3)
   const [posterStyle, setPosterStyle] = useState<PosterStyleId>('aurora');
+  const [posterAspect, setPosterAspect] = useState<PosterAspectRatio>('3:4');
   const [posterManualMode, setPosterManualMode] = useState(false);
   const [posterManualText, setPosterManualText] = useState('');
   const [selectedLyricIndices, setSelectedLyricIndices] = useState<number[]>([]);
@@ -1479,14 +1938,323 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
   const [posterCover, setPosterCover] = useState<PosterCoverSource | null>(null);
   const [posterLoadingCover, setPosterLoadingCover] = useState(false);
   const [posterBusy, setPosterBusy] = useState<'copy' | 'export' | null>(null);
+  const [posterSuccess, setPosterSuccess] = useState<'copy' | 'export' | null>(
+    null
+  );
   const [posterToast, setPosterToast] = useState<{
     kind: 'ok' | 'err';
     text: string;
   } | null>(null);
+  const [bodyFade, setBodyFade] = useState<{ top: boolean; bottom: boolean }>({
+    top: false,
+    bottom: false,
+  });
+  const [lyricListFade, setLyricListFade] = useState<{
+    top: boolean;
+    bottom: boolean;
+  }>({ top: false, bottom: false });
 
+  const bodyScrollRef = useRef<HTMLDivElement | null>(null);
+  const lyricListRef = useRef<HTMLDivElement | null>(null);
   const posterCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const hdPosterCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const backdropPointerDownOnSelfRef = useRef<boolean>(false);
+  const [posterCanvasNode, setPosterCanvasNode] =
+    useState<HTMLCanvasElement | null>(null);
+  const handlePosterCanvasRef = useCallback(
+    (node: HTMLCanvasElement | null) => {
+      posterCanvasRef.current = node;
+      setPosterCanvasNode(node);
+    },
+    []
+  );
   const toastTimerRef = useRef<number | null>(null);
-  const resetConfirmTimerRef = useRef<number | null>(null);
+  const successTimerRef = useRef<number | null>(null);
+  const consumedSeedSignatureRef = useRef<string | null>(null);
+
+  const syncBodyScrollFade = useCallback(() => {
+    const el = bodyScrollRef.current;
+    if (!el) return;
+    const top = el.scrollTop > 4;
+    const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 4;
+    setBodyFade((prev) =>
+      prev.top === top && prev.bottom === bottom ? prev : { top, bottom }
+    );
+  }, []);
+
+  const syncLyricListFade = useCallback(() => {
+    const el = lyricListRef.current;
+    if (!el) return;
+    const top = el.scrollTop > 4;
+    const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 4;
+    setLyricListFade((prev) =>
+      prev.top === top && prev.bottom === bottom ? prev : { top, bottom }
+    );
+  }, []);
+
+  const syncEqPresetRailFade = useCallback(() => {
+    const el = eqPresetRailRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 3;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 3;
+    setEqPresetRailFade((prev) =>
+      prev.left === left && prev.right === right ? prev : { left, right }
+    );
+  }, []);
+
+  // Keep single-row EQ preset rail edge masks & wheel horizontal scroll in sync
+  useEffect(() => {
+    if (!open || activeTab !== 'eq' || tuningSubview !== 'eq') return;
+    const el = eqPresetRailRef.current;
+    if (!el) return;
+
+    const raf = window.requestAnimationFrame(syncEqPresetRailFade);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(syncEqPresetRailFade);
+      ro.observe(el);
+    }
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth + 1) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && e.deltaY !== 0) {
+        e.preventDefault();
+        el.scrollLeft += e.deltaY;
+        syncEqPresetRailFade();
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      ro?.disconnect();
+      el.removeEventListener('wheel', onWheel);
+    };
+  }, [
+    open,
+    activeTab,
+    tuningSubview,
+    studio.customEqPresets.length,
+    studio.eqPresetId,
+    syncEqPresetRailFade,
+  ]);
+
+  // Auto-scroll active EQ preset chip into view inside horizontal rail
+  useEffect(() => {
+    if (!open || activeTab !== 'eq' || tuningSubview !== 'eq') return;
+    const raf = window.requestAnimationFrame(() => {
+      const rail = eqPresetRailRef.current;
+      if (!rail) return;
+      const activeEl = rail.querySelector<HTMLElement>(
+        '[data-eq-preset-active="true"]'
+      );
+      if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+        activeEl.scrollIntoView({
+          inline: 'nearest',
+          block: 'nearest',
+          behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        });
+      }
+      syncEqPresetRailFade();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [
+    open,
+    activeTab,
+    tuningSubview,
+    studio.eqPresetId,
+    prefersReducedMotion,
+    syncEqPresetRailFade,
+  ]);
+
+  // Clean up momentary A/B hold state if modal closes or unmounts mid-press
+  const cancelAbMomentaryHold = useCallback((restoreIfHeld: boolean) => {
+    if (abHoldTimerRef.current !== null) {
+      window.clearTimeout(abHoldTimerRef.current);
+      abHoldTimerRef.current = null;
+    }
+    if (abHoldActivatedRef.current) {
+      abHoldActivatedRef.current = false;
+      setAbMomentaryHolding(false);
+      if (restoreIfHeld) {
+        audioStudio.setMasterBypassed(abWasBypassedBeforePressRef.current);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      cancelAbMomentaryHold(true);
+    }
+    return () => {
+      cancelAbMomentaryHold(true);
+    };
+  }, [open, cancelAbMomentaryHold]);
+
+  const handleAbPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0) return;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    abWasBypassedBeforePressRef.current = studio.masterBypassed;
+    abHoldActivatedRef.current = false;
+    if (abHoldTimerRef.current !== null) {
+      window.clearTimeout(abHoldTimerRef.current);
+    }
+    abHoldTimerRef.current = window.setTimeout(() => {
+      abHoldTimerRef.current = null;
+      abHoldActivatedRef.current = true;
+      setAbMomentaryHolding(true);
+      audioStudio.setMasterBypassed(!abWasBypassedBeforePressRef.current);
+    }, 220);
+  };
+
+  const handleAbPointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0) return;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    if (abHoldTimerRef.current !== null) {
+      window.clearTimeout(abHoldTimerRef.current);
+      abHoldTimerRef.current = null;
+    }
+    if (abHoldActivatedRef.current) {
+      abHoldActivatedRef.current = false;
+      setAbMomentaryHolding(false);
+      audioStudio.setMasterBypassed(abWasBypassedBeforePressRef.current);
+    } else {
+      audioStudio.setMasterBypassed(!abWasBypassedBeforePressRef.current);
+    }
+  };
+
+  const handleAbKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === ' ' || e.key === 'Enter') {
+      e.preventDefault();
+      audioStudio.toggleMasterBypass();
+    }
+  };
+
+  const handleSelectTab = useCallback(
+    (nextTab: StudioTabId) => {
+      if (nextTab === activeTab) return;
+      setTabDirection(
+        STUDIO_TAB_ORDER[nextTab] > STUDIO_TAB_ORDER[activeTab] ? 1 : -1
+      );
+      setActiveTab(nextTab);
+    },
+    [activeTab]
+  );
+
+  const handleSelectTuningSubview = useCallback(
+    (nextSubview: TuningSubviewId) => {
+      if (nextSubview === tuningSubview) return;
+      setSubviewDirection(
+        TUNING_SUBVIEW_ORDER[nextSubview] > TUNING_SUBVIEW_ORDER[tuningSubview]
+          ? 1
+          : -1
+      );
+      setTuningSubview(nextSubview);
+    },
+    [tuningSubview]
+  );
+
+  // Listen to `scaiom:open-audio-studio` custom event (LyricStreamViewport integration)
+  useEffect(() => {
+    const onOpenStudio = (evt: Event) => {
+      const detail = (
+        evt as CustomEvent<{ tab?: StudioTabId; posterSeedLines?: string[] }>
+      ).detail;
+      if (detail?.tab && detail.tab in STUDIO_TAB_ORDER) {
+        setActiveTab(detail.tab);
+      }
+    };
+    window.addEventListener('scaiom:open-audio-studio', onOpenStudio);
+    return () => {
+      window.removeEventListener('scaiom:open-audio-studio', onOpenStudio);
+    };
+  }, []);
+
+  // Poll loudness readout gently while Space & Playback subview is open and loudness normalization is enabled
+  useEffect(() => {
+    if (
+      !open ||
+      activeTab !== 'eq' ||
+      tuningSubview !== 'space' ||
+      studio.loudnessMode === 'off'
+    ) {
+      return;
+    }
+    setLoudnessReadout(audioStudio.getLoudnessReadout());
+    const id = window.setInterval(() => {
+      setLoudnessReadout(audioStudio.getLoudnessReadout());
+    }, 350);
+    return () => window.clearInterval(id);
+  }, [open, activeTab, tuningSubview, studio.loudnessMode]);
+
+  useEffect(() => {
+    if (!open) return;
+    const el = bodyScrollRef.current;
+    if (!el) return;
+    if (el.scrollTop !== 0) {
+      if (prefersReducedMotion || typeof el.scrollTo !== 'function') {
+        el.scrollTop = 0;
+      } else {
+        el.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    }
+    const raf = window.requestAnimationFrame(() => {
+      syncBodyScrollFade();
+      syncLyricListFade();
+    });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => {
+        syncBodyScrollFade();
+        syncLyricListFade();
+      });
+      ro.observe(el);
+    }
+    return () => {
+      window.cancelAnimationFrame(raf);
+      ro?.disconnect();
+    };
+  }, [
+    activeTab,
+    tuningSubview,
+    open,
+    prefersReducedMotion,
+    syncBodyScrollFade,
+    syncLyricListFade,
+  ]);
+
+  const tabMotionVariants = useMemo<Variants>(
+    () => ({
+      enter: (dir: number) => ({
+        opacity: 0,
+        x: prefersReducedMotion ? 0 : dir > 0 ? 10 : -10,
+      }),
+      center: {
+        opacity: 1,
+        x: 0,
+        transition: prefersReducedMotion
+          ? { duration: 0.06, ease: EASE_OUT_CUBIC }
+          : { duration: 0.18, ease: EASE_OUT_CUBIC },
+      },
+      exit: (dir: number) => ({
+        opacity: 0,
+        x: prefersReducedMotion ? 0 : dir > 0 ? -8 : 8,
+        transition: {
+          duration: prefersReducedMotion ? 0.05 : 0.09,
+          ease: EASE_OUT_CUBIC,
+        },
+      }),
+    }),
+    [prefersReducedMotion]
+  );
 
   const showToast = useCallback((kind: 'ok' | 'err', text: string) => {
     setPosterToast({ kind, text });
@@ -1496,36 +2264,168 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
     }, 2800);
   }, []);
 
+  const flashActionSuccess = useCallback((kind: 'copy' | 'export') => {
+    setPosterSuccess(kind);
+    if (successTimerRef.current) window.clearTimeout(successTimerRef.current);
+    successTimerRef.current = window.setTimeout(() => {
+      setPosterSuccess(null);
+    }, 1600);
+  }, []);
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-      if (resetConfirmTimerRef.current) window.clearTimeout(resetConfirmTimerRef.current);
+      if (successTimerRef.current) window.clearTimeout(successTimerRef.current);
     };
   }, []);
 
-  // Capture Escape key before App.tsx so closing studio never closes LyricsStage behind it
   useEffect(() => {
-    if (!open) return;
+    if (!open && annualReportOpen) {
+      setAnnualReportOpen(false);
+    }
+  }, [open, annualReportOpen]);
+
+  useEffect(() => {
+    if (open && !syncSnap.loaded) {
+      void cloudSync.loadConfig();
+    }
+  }, [open, syncSnap.loaded]);
+
+  const cloudSyncBadge = useMemo(
+    () => ({
+      configured:
+        syncSnap.config.enabled && isCloudSyncConfigured(syncSnap.config),
+      status: syncSnap.lastError ? 'error' : syncSnap.config.lastSyncStatus,
+      lastSyncAt: syncSnap.config.lastSyncAt,
+      syncing: syncSnap.syncing,
+      onSyncNow: () => {
+        void cloudSync.syncNow();
+      },
+    }),
+    [syncSnap.config, syncSnap.lastError, syncSnap.syncing]
+  );
+
+  const handleOpenCloudSyncSettings = useCallback(() => {
+    onClose();
+    const store = usePlayerStore.getState();
+    store.setLyricsOpen(false);
+    store.setActivePage('settings');
+    const scrollToCard = () => {
+      const el = document.getElementById('cloud-sync-settings-card');
+      if (!el) return false;
+      el.scrollIntoView({
+        behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        block: 'start',
+      });
+      return true;
+    };
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        if (!scrollToCard()) {
+          window.setTimeout(scrollToCard, 120);
+        }
+      });
+    });
+  }, [onClose, prefersReducedMotion]);
+
+  // 10-Band EQ Preset Import / Export state & handlers
+  const [eqToolMode, setEqToolMode] = useState<'none' | 'import' | 'export'>(
+    'none'
+  );
+  const [eqImportText, setEqImportText] = useState('');
+  const [eqFeedback, setEqFeedback] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+  const eqFileInputRef = useRef<HTMLInputElement | null>(null);
+  const eqFeedbackTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setEqToolMode('none');
+    }
+  }, [open]);
+
+  useEffect(() => {
+    return () => {
+      if (eqFeedbackTimerRef.current !== null) {
+        window.clearTimeout(eqFeedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open || annualReportOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (
+          document.querySelector(
+            '[data-custom-context-menu="true"], [data-command-palette="true"]'
+          )
+        ) {
+          return;
+        }
+        if (savingEqPreset) {
+          e.preventDefault();
+          e.stopPropagation();
+          setSavingEqPreset(false);
+          return;
+        }
+        if (eqToolMode !== 'none') {
+          e.preventDefault();
+          e.stopPropagation();
+          setEqToolMode('none');
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         onClose();
+        return;
+      }
+
+      // Keyboard `B` shortcut inside modal (non-input state) toggles Master DSP A/B Original Audio Compare
+      if (
+        (e.key === 'b' || e.key === 'B') &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.repeat
+      ) {
+        const target = e.target as HTMLElement | null;
+        const isEditable = Boolean(
+          target &&
+            (target instanceof HTMLInputElement ||
+              target instanceof HTMLTextAreaElement ||
+              target instanceof HTMLSelectElement ||
+              target.isContentEditable)
+        );
+        if (!isEditable) {
+          e.preventDefault();
+          audioStudio.toggleMasterBypass();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, onClose]);
+  }, [open, annualReportOpen, savingEqPreset, eqToolMode, onClose]);
 
-  // Live 1s countdown ticker when sleep timer is active
   useEffect(() => {
-    if (!open || !sleepTimerEndAt) return;
-    setNowTs(Date.now());
-    const id = window.setInterval(() => setNowTs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [open, sleepTimerEndAt]);
+    if (!sleepTimerEndAt) {
+      setSelectedSleepPresetMin(null);
+      setSleepTotalSpanMs(0);
+      return;
+    }
+    const rem = Math.max(0, sleepTimerEndAt - Date.now());
+    setSleepTotalSpanMs((prev) => (prev >= rem && prev > 0 ? prev : rem));
+  }, [sleepTimerEndAt]);
 
-  // Filter meaningful selectable lyric lines from currentLyrics
+  useEffect(() => {
+    if (!open || (!sleepTimerEndAt && !sleepTimerAfterCurrent)) return;
+    setNowTs(Date.now());
+    const id = window.setInterval(() => setNowTs(Date.now()), 250);
+    return () => window.clearInterval(id);
+  }, [open, sleepTimerEndAt, sleepTimerAfterCurrent]);
+
   const selectableLyrics = useMemo<
     Array<{ idx: number; line: LyricLine }>
   >(() => {
@@ -1541,9 +2441,73 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
     return out;
   }, [currentLyrics]);
 
-  // Auto-select 2–3 lines around current playback timestamp when song/lyrics change
+  const activePlayingLyricIdx = useMemo<number | null>(() => {
+    if (selectableLyrics.length === 0) return null;
+    const nowMs = playbackClock.currentTimeMs || 0;
+    let anchorPos = 0;
+    for (let i = 0; i < selectableLyrics.length; i++) {
+      if (selectableLyrics[i].line.startMs <= nowMs + 600) {
+        anchorPos = i;
+      } else {
+        break;
+      }
+    }
+    return selectableLyrics[anchorPos]?.idx ?? null;
+  }, [selectableLyrics, open, activeTab, currentSong?.mid]);
+
+  // Consume `posterSeedLines` when opening studio or arriving at Poster Tab
   useEffect(() => {
-    if (!open) return;
+    if (!open || !posterSeedLines || posterSeedLines.length === 0) return;
+
+    const cleaned = posterSeedLines
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(0, 4);
+    if (cleaned.length === 0) {
+      setPosterSeedLines(null);
+      return;
+    }
+
+    const sig = cleaned.join('\n');
+    consumedSeedSignatureRef.current = sig;
+    setActiveTab('archive');
+
+    const normalize = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+    const matchedIndices: number[] = [];
+    const used = new Set<number>();
+
+    for (const seed of cleaned) {
+      const targetNorm = normalize(seed);
+      const found = selectableLyrics.find(
+        (item) =>
+          !used.has(item.idx) && normalize(item.line.text) === targetNorm
+      );
+      if (found) {
+        used.add(found.idx);
+        matchedIndices.push(found.idx);
+      }
+    }
+
+    if (matchedIndices.length === cleaned.length && matchedIndices.length > 0) {
+      setPosterManualMode(false);
+      setSelectedLyricIndices(matchedIndices.sort((a, b) => a - b));
+    } else {
+      setPosterManualMode(true);
+      setPosterManualText(cleaned.join('\n'));
+    }
+
+    setPosterSeedLines(null);
+  }, [open, posterSeedLines, selectableLyrics, setPosterSeedLines]);
+
+  // Default lyric selection around active playback timestamp
+  useEffect(() => {
+    if (!open) {
+      consumedSeedSignatureRef.current = null;
+      return;
+    }
+    if (posterSeedLines && posterSeedLines.length > 0) return;
+    if (consumedSeedSignatureRef.current) return;
+
     if (selectableLyrics.length === 0) {
       setSelectedLyricIndices([]);
       setPosterManualMode(true);
@@ -1567,7 +2531,7 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
         break;
       }
     }
-    // Skip very first metadata-like lines (e.g. "作词：xxx") if possible
+
     const looksLikeCredit = (t: string) =>
       /^(作词|作曲|编曲|制作人|演唱|词|曲|混音|母带)\s*[:：]/.test(t);
     while (
@@ -1591,14 +2555,179 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
       picked.push(selectableLyrics[0].idx);
     }
     setSelectedLyricIndices(picked);
-  }, [open, currentSong?.mid, currentSong?.id, selectableLyrics]);
+  }, [open, currentSong?.mid, currentSong?.id, selectableLyrics, posterSeedLines]);
+
+  // Auto-scroll lyric picker list to currently playing line on Archive/Poster Tab open
+  useEffect(() => {
+    if (!open || activeTab !== 'archive' || posterManualMode) return;
+    const targetIdx =
+      selectedLyricIndices[0] ?? activePlayingLyricIdx ?? null;
+    if (targetIdx === null) return;
+
+    const rafId = window.requestAnimationFrame(() => {
+      const listEl = lyricListRef.current;
+      if (!listEl) return;
+      const targetBtn = listEl.querySelector<HTMLElement>(
+        `[data-poster-lyric-idx="${targetIdx}"]`
+      );
+      if (targetBtn && typeof targetBtn.scrollIntoView === 'function') {
+        targetBtn.scrollIntoView({
+          block: 'center',
+          behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        });
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    open,
+    activeTab,
+    posterManualMode,
+    currentSong?.mid,
+    activePlayingLyricIdx,
+    prefersReducedMotion,
+  ]);
+
+  const showEqFeedback = useCallback((kind: 'ok' | 'err', text: string) => {
+    setEqFeedback({ kind, text });
+    if (eqFeedbackTimerRef.current !== null) {
+      window.clearTimeout(eqFeedbackTimerRef.current);
+    }
+    eqFeedbackTimerRef.current = window.setTimeout(() => {
+      setEqFeedback(null);
+      eqFeedbackTimerRef.current = null;
+    }, 4200);
+  }, []);
+
+  const runEqTextImport = useCallback(
+    (rawText: string, filename?: string) => {
+      const result = audioStudio.importEqPresetsFromText(rawText, {
+        filename,
+        applyFirst: true,
+      });
+      if (!result.ok) {
+        showEqFeedback('err', result.error ?? '导入失败，请检查 EQ 预设内容');
+        return false;
+      }
+
+      const totalCount = result.importedCount + result.updatedCount;
+      const formatTag = formatEqImportFormatLabel(result.format);
+      const firstName = result.appliedPreset?.name ?? '新预设';
+      const detail = result.meta ? ` · ${result.meta}` : '';
+      const msg =
+        totalCount > 1
+          ? `已导入 ${totalCount} 组预设并应用「${firstName}」（${formatTag}）`
+          : `已导入并应用「${firstName}」（${formatTag}${detail}）`;
+      showEqFeedback('ok', msg);
+      setEqImportText('');
+      setEqToolMode('none');
+      return true;
+    },
+    [showEqFeedback]
+  );
+
+  const handleEqFileInputChange = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      try {
+        const text = await file.text();
+        runEqTextImport(text, file.name);
+      } catch {
+        showEqFeedback('err', '读取所选预设文件失败，请确认文件可读');
+      }
+    },
+    [runEqTextImport, showEqFeedback]
+  );
+
+  const handleEqImportClipboard = useCallback(async () => {
+    try {
+      if (
+        !navigator.clipboard ||
+        typeof navigator.clipboard.readText !== 'function'
+      ) {
+        showEqFeedback('err', '当前环境不支持自动读取剪贴板，请直接粘贴到下方输入框');
+        return;
+      }
+      const clipText = await navigator.clipboard.readText();
+      if (!clipText || !clipText.trim()) {
+        showEqFeedback('err', '剪贴板为空，请先复制 JSON 或 AutoEq 文本');
+        return;
+      }
+      setEqImportText(clipText);
+      runEqTextImport(clipText);
+    } catch {
+      showEqFeedback('err', '读取剪贴板受限，请按 Ctrl+V 粘贴到下方输入框后导入');
+    }
+  }, [runEqTextImport, showEqFeedback]);
+
+  const handleEqExportDownload = useCallback(
+    (scope: 'current' | 'custom', format: 'json' | 'apo') => {
+      try {
+        const payload = audioStudio.exportEqPresets(scope, format);
+        const blob = new Blob([payload.content], { type: payload.mimeType });
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = payload.filename;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+        showEqFeedback(
+          'ok',
+          format === 'apo'
+            ? `已导出 EqualizerAPO 文本：${payload.filename}`
+            : `已导出 ${payload.label}（${payload.filename}）`
+        );
+        setEqToolMode('none');
+      } catch {
+        showEqFeedback('err', '导出 EQ 预设失败，请稍后重试');
+      }
+    },
+    [showEqFeedback]
+  );
+
+  const handleEqCopyExport = useCallback(
+    async (format: 'json' | 'apo') => {
+      const payload = audioStudio.exportEqPresets('current', format);
+      try {
+        if (
+          navigator.clipboard &&
+          typeof navigator.clipboard.writeText === 'function'
+        ) {
+          await navigator.clipboard.writeText(payload.content);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = payload.content;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+        }
+        showEqFeedback(
+          'ok',
+          format === 'apo'
+            ? `已复制「${payload.label}」AutoEq / APO 文本到剪贴板`
+            : `已复制「${payload.label}」JSON 到剪贴板`
+        );
+        setEqToolMode('none');
+      } catch {
+        showEqFeedback('err', '复制到剪贴板失败，请改用文件导出');
+      }
+    },
+    [showEqFeedback]
+  );
 
   // Load high-resolution CORS-safe cover art when Tab 3 is open or track changes
   useEffect(() => {
     if (!open || activeTab !== 'archive') return;
     let cancelled = false;
     setPosterLoadingCover(true);
-    const coverUrl = currentSong?.coverUrl || currentSong?.album?.coverUrl || '';
+    const coverUrl =
+      currentSong?.coverUrl || currentSong?.album?.coverUrl || '';
     const fallbackAccent = currentSong?.accentColor || accentPalette[1];
 
     loadHighResPosterCover(coverUrl, fallbackAccent)
@@ -1624,16 +2753,88 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, activeTab, currentSong?.coverUrl, currentSong?.album?.coverUrl, currentSong?.accentColor, accentPalette]);
+  }, [
+    open,
+    activeTab,
+    currentSong?.coverUrl,
+    currentSong?.album?.coverUrl,
+    currentSong?.accentColor,
+    accentPalette,
+  ]);
 
-  // Resolve poster lyric lines (from selected lyrics or manual editor)
+  // Persisted Lyric Poster preferences
+  const [posterFont, setPosterFont] = useState<PosterFontId>(
+    () => loadPosterStudioPrefs().font
+  );
+  const [posterPlatformMode, setPosterPlatformMode] =
+    useState<PosterPlatformMode>(() => loadPosterStudioPrefs().platformMode);
+  const [posterTextAlign, setPosterTextAlign] = useState<PosterTextAlignId>(
+    () => loadPosterStudioPrefs().textAlign
+  );
+  const [posterFontScale, setPosterFontScale] = useState<PosterFontScaleId>(
+    () => loadPosterStudioPrefs().fontScale
+  );
+  const [posterShowDate, setPosterShowDate] = useState<boolean>(
+    () => loadPosterStudioPrefs().showDate
+  );
+  const [posterShowAlbum, setPosterShowAlbum] = useState<boolean>(
+    () => loadPosterStudioPrefs().showAlbum
+  );
+  const [posterPrefsHydrated, setPosterPrefsHydrated] = useState(false);
+
+  useEffect(() => {
+    const prefs = loadPosterStudioPrefs();
+    setPosterStyle(prefs.style);
+    setPosterAspect(prefs.aspect);
+    setPosterShowTrans(prefs.showTrans);
+    setPosterFont(prefs.font);
+    setPosterPlatformMode(prefs.platformMode);
+    setPosterTextAlign(prefs.textAlign);
+    setPosterFontScale(prefs.fontScale);
+    setPosterShowDate(prefs.showDate);
+    setPosterShowAlbum(prefs.showAlbum);
+    setPosterPrefsHydrated(true);
+  }, []);
+
+  useEffect(() => {
+    if (!posterPrefsHydrated) return;
+    savePosterStudioPrefs({
+      style: posterStyle,
+      aspect: posterAspect,
+      font: posterFont,
+      platformMode: posterPlatformMode,
+      textAlign: posterTextAlign,
+      fontScale: posterFontScale,
+      showDate: posterShowDate,
+      showAlbum: posterShowAlbum,
+      showTrans: posterShowTrans,
+    });
+  }, [
+    posterPrefsHydrated,
+    posterStyle,
+    posterAspect,
+    posterFont,
+    posterPlatformMode,
+    posterTextAlign,
+    posterFontScale,
+    posterShowDate,
+    posterShowAlbum,
+    posterShowTrans,
+  ]);
+
+  const resolvedPosterPlatformBadge = useMemo(
+    () =>
+      resolvePosterPlatformBadge(posterPlatformMode, currentSong?.platform),
+    [posterPlatformMode, currentSong?.platform]
+  );
+
   const posterLines = useMemo<Array<{ text: string; trans?: string }>>(() => {
     if (posterManualMode || selectableLyrics.length === 0) {
       return posterManualText
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean)
-        .slice(0, 4)
+        .slice(0, MAX_POSTER_LYRIC_LINES)
         .map((text) => ({ text }));
     }
     const sorted = [...selectedLyricIndices].sort((a, b) => a - b);
@@ -1653,11 +2854,11 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
     currentLyrics,
   ]);
 
-  // Render 1080×1440 HD Poster live onto the preview canvas whenever inputs change
+  // Render full-resolution offscreen HD Poster canvas, then stepped-antialias downsample to preview canvas
   useEffect(() => {
     if (!open || activeTab !== 'archive') return;
-    const canvas = posterCanvasRef.current;
-    if (!canvas) return;
+    const previewCanvas = posterCanvasNode ?? posterCanvasRef.current;
+    if (!previewCanvas) return;
     const fallbackAccent = currentSong?.accentColor || accentPalette[1];
     const effectiveCover: PosterCoverSource =
       posterCover ??
@@ -1671,26 +2872,51 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
         };
       })();
 
-    renderLyricPoster(canvas, {
+    if (!hdPosterCanvasRef.current) {
+      hdPosterCanvasRef.current = document.createElement('canvas');
+    }
+    const hdCanvas = hdPosterCanvasRef.current;
+
+    renderLyricPoster(hdCanvas, {
       style: posterStyle,
-      songTitle: currentSong?.title || '流光旋律',
-      artistText: currentSong?.artistText || 'ScaiomMusic',
+      aspect: posterAspect,
+      font: posterFont,
+      platformMode: posterPlatformMode,
+      songPlatform: currentSong?.platform,
+      textAlign: posterTextAlign,
+      fontScale: posterFontScale,
+      showDate: posterShowDate,
+      showAlbum: posterShowAlbum,
+      songTitle: currentSong?.title || '未命名曲目',
+      artistText: currentSong?.artistText || '未知歌手',
       albumName: currentSong?.album?.name || '',
       lines: posterLines,
       showTrans: posterShowTrans,
       cover: effectiveCover,
       accentPaletteHex: accentPalette,
     });
+
+    const targetCssWidth = posterAspect === '9:16' ? 168 : 206;
+    drawSteppedDownsampledPreview(hdCanvas, previewCanvas, targetCssWidth);
   }, [
     open,
     activeTab,
+    posterCanvasNode,
     posterStyle,
+    posterAspect,
+    posterFont,
+    posterPlatformMode,
+    posterTextAlign,
+    posterFontScale,
+    posterShowDate,
+    posterShowAlbum,
     posterLines,
     posterShowTrans,
     posterCover,
     currentSong?.title,
     currentSong?.artistText,
     currentSong?.album?.name,
+    currentSong?.platform,
     currentSong?.accentColor,
     accentPalette,
   ]);
@@ -1698,20 +2924,69 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
   const toggleLyricLine = (rawIdx: number) => {
     setSelectedLyricIndices((prev) => {
       if (prev.includes(rawIdx)) {
-        if (prev.length <= 1) return prev; // Keep at least 1 line selected
         return prev.filter((i) => i !== rawIdx);
       }
-      if (prev.length >= 4) {
-        showToast('err', '海报最多支持选择 4 句歌词');
+      if (prev.length >= MAX_POSTER_LYRIC_LINES) {
+        showToast('err', `海报最多支持选择 ${MAX_POSTER_LYRIC_LINES} 句歌词`);
         return prev;
       }
       return [...prev, rawIdx].sort((a, b) => a - b);
     });
   };
 
+  const handleLocatePlayingLyric = () => {
+    if (selectableLyrics.length === 0) {
+      showToast('err', '当前歌曲暂无可选歌词');
+      return;
+    }
+    setPosterManualMode(false);
+    const nowMs = playbackClock.currentTimeMs || 0;
+    let anchorPos = 0;
+    for (let i = 0; i < selectableLyrics.length; i++) {
+      if (selectableLyrics[i].line.startMs <= nowMs + 600) {
+        anchorPos = i;
+      } else {
+        break;
+      }
+    }
+    const targetIdx = selectableLyrics[anchorPos]?.idx;
+    if (targetIdx === undefined) return;
+    setSelectedLyricIndices((prev) => {
+      if (prev.includes(targetIdx)) return prev;
+      if (prev.length >= MAX_POSTER_LYRIC_LINES) {
+        return [targetIdx];
+      }
+      return [...prev, targetIdx].sort((a, b) => a - b);
+    });
+    window.requestAnimationFrame(() => {
+      const listEl = lyricListRef.current;
+      if (!listEl) return;
+      const targetBtn = listEl.querySelector<HTMLElement>(
+        `[data-poster-lyric-idx="${targetIdx}"]`
+      );
+      if (targetBtn && typeof targetBtn.scrollIntoView === 'function') {
+        targetBtn.scrollIntoView({
+          block: 'center',
+          behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        });
+      }
+    });
+    showToast('ok', '已定位并选中当前在播句');
+  };
+
+  const handleClearPosterSelection = () => {
+    if (posterManualMode || selectableLyrics.length === 0) {
+      setPosterManualText('');
+      showToast('ok', '已清空手写内容');
+      return;
+    }
+    setSelectedLyricIndices([]);
+    showToast('ok', `已清空已选歌词，可重新勾选 1–${MAX_POSTER_LYRIC_LINES} 句`);
+  };
+
   const renderPosterBlob = (): Promise<Blob> => {
     return new Promise((resolve, reject) => {
-      const canvas = posterCanvasRef.current;
+      const canvas = hdPosterCanvasRef.current ?? posterCanvasRef.current;
       if (!canvas) {
         reject(new Error('画布尚未就绪'));
         return;
@@ -1731,6 +3006,10 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
     });
   };
 
+  const posterDims = getPosterDimensions(posterAspect);
+  const activeAspectMeta =
+    POSTER_ASPECTS.find((a) => a.id === posterAspect) ?? POSTER_ASPECTS[0];
+
   const handleCopyPoster = async () => {
     if (posterBusy) return;
     setPosterBusy('copy');
@@ -1747,7 +3026,8 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
       await navigator.clipboard.write([
         new ClipboardItem({ 'image/png': blob }),
       ]);
-      showToast('ok', '已复制 1080×1440 高清海报到剪贴板');
+      flashActionSuccess('copy');
+      showToast('ok', `已复制 ${posterDims.label} 高清海报到剪贴板`);
     } catch {
       showToast('err', '剪贴板写入受限，请直接点击「导出 PNG」保存');
     } finally {
@@ -1760,9 +3040,14 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
     setPosterBusy('export');
     try {
       const blob = await renderPosterBlob();
-      const titlePart = sanitizeFilenamePart(currentSong?.title || 'LyricPoster');
-      const artistPart = sanitizeFilenamePart(currentSong?.artistText || 'Scaiom');
-      const fileName = `ScaiomPoster_${titlePart}_${artistPart}.png`;
+      const titlePart = sanitizeFilenamePart(
+        currentSong?.title || 'LyricPoster'
+      );
+      const artistPart = sanitizeFilenamePart(
+        currentSong?.artistText || 'Music'
+      );
+      const ratioPart = posterAspect.replace(':', 'x');
+      const fileName = `LyricPoster_${titlePart}_${artistPart}_${ratioPart}.png`;
 
       const objectUrl = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -1772,7 +3057,8 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
       link.click();
       document.body.removeChild(link);
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
-      showToast('ok', `已导出高清海报 ${fileName}`);
+      flashActionSuccess('export');
+      showToast('ok', `已导出 ${posterDims.label} 海报`);
     } catch {
       showToast('err', '导出海报失败，请稍后重试');
     } finally {
@@ -1800,1214 +3086,3343 @@ export const AudioStudioModal: React.FC<AudioStudioModalProps> = ({
     playOrResume(song);
   };
 
-  const handleResetStatsClick = () => {
-    if (!confirmResetStats) {
-      setConfirmResetStats(true);
-      if (resetConfirmTimerRef.current) {
-        window.clearTimeout(resetConfirmTimerRef.current);
-      }
-      resetConfirmTimerRef.current = window.setTimeout(() => {
-        setConfirmResetStats(false);
-      }, 3500);
-      return;
+  const handleSaveCustomEqPreset = () => {
+    const saved = audioStudio.saveCustomEqPreset(customEqName);
+    if (saved) {
+      setCustomEqName('');
+      setSavingEqPreset(false);
     }
-    listeningStats.resetAll();
-    setConfirmResetStats(false);
   };
 
+  const handleSelectSleepPreset = (minutes: number) => {
+    setSelectedSleepPresetMin(minutes);
+    setSleepTotalSpanMs(minutes * 60 * 1000);
+    setSleepTimerMinutes(minutes);
+  };
+
+  const handleApplyCustomSleepMinutes = () => {
+    const parsed = Number.parseInt(customSleepMinutes, 10);
+    if (!Number.isFinite(parsed) || parsed < 1) return;
+    const clamped = Math.max(1, Math.min(240, parsed));
+    setCustomSleepMinutes(String(clamped));
+    const matchedPreset = SLEEP_PRESETS.some((p) => p.minutes === clamped)
+      ? clamped
+      : null;
+    setSelectedSleepPresetMin(matchedPreset);
+    setSleepTotalSpanMs(clamped * 60 * 1000);
+    setSleepTimerMinutes(clamped);
+  };
+
+  const handleExtendSleepTimer10Min = () => {
+    const baseRemainingMs = sleepTimerEndAt
+      ? Math.max(0, sleepTimerEndAt - Date.now())
+      : 0;
+    const nextTotalMs = Math.min(
+      240 * 60 * 1000,
+      baseRemainingMs + 10 * 60 * 1000
+    );
+    setSelectedSleepPresetMin(null);
+    setSleepTotalSpanMs((prev) =>
+      Math.max(prev + 10 * 60 * 1000, nextTotalMs)
+    );
+    setSleepTimerMinutes(nextTotalMs / 60_000);
+  };
+
+  const handleSelectSpatialRoom = useCallback(
+    (roomId: SpatialRoomPreset) => {
+      if (studio.concertModeEnabled) {
+        audioStudio.setConcertModeEnabled(false);
+      }
+      audioStudio.setSpatialRoom(roomId);
+    },
+    [studio.concertModeEnabled]
+  );
+
+  // Derived Telemetry & UI Labels
   const hasActiveSleepTimer = Boolean(sleepTimerEndAt) || sleepTimerAfterCurrent;
   const remainingTimerMs = sleepTimerEndAt
     ? Math.max(0, sleepTimerEndAt - nowTs)
     : 0;
+  const resolvedTrackDurationMs = durationMs || currentSong?.durationMs || 0;
+  const remainingTrackRealMs =
+    sleepTimerAfterCurrent && resolvedTrackDurationMs > 25_000
+      ? Math.max(
+          0,
+          Math.round(
+            (resolvedTrackDurationMs - (playbackClock.currentTimeMs || 0)) /
+              Math.max(0.5, playbackRate || 1)
+          )
+        )
+      : 0;
+  const isCountdownFinal15s =
+    Boolean(sleepTimerEndAt) &&
+    remainingTimerMs > 0 &&
+    remainingTimerMs <= 15_000;
+  const isAfterCurrentFinalFade =
+    !sleepTimerEndAt &&
+    sleepTimerAfterCurrent &&
+    remainingTrackRealMs > 0 &&
+    remainingTrackRealMs <= 12_000;
+  const isSleepWarmBreathing = isCountdownFinal15s || sleepTimerAfterCurrent;
+  const sleepProgressRatio = sleepTimerEndAt
+    ? Math.max(
+        0,
+        Math.min(
+          1,
+          remainingTimerMs /
+            Math.max(remainingTimerMs, sleepTotalSpanMs || remainingTimerMs || 1)
+        )
+      )
+    : sleepTimerAfterCurrent
+      ? 1
+      : 0;
+  const sleepCapsuleReadoutText = sleepTimerEndAt
+    ? isCountdownFinal15s
+      ? `柔淡中 · ${formatCountdown(remainingTimerMs)}`
+      : formatCountdown(remainingTimerMs)
+    : isAfterCurrentFinalFade
+      ? `柔淡中 · ${formatCountdown(remainingTrackRealMs)}`
+      : '播完本首停止';
+  const crossTabSleepBadgeText = sleepTimerEndAt
+    ? formatCountdown(remainingTimerMs)
+    : isAfterCurrentFinalFade
+      ? formatCountdown(remainingTrackRealMs)
+      : '本首停';
 
-  const activeBackdropPresetId =
-    Math.abs(bgIntensity - 0.36) < 0.08 && Math.abs(bgBlur - 96) < 12
-      ? 'focus'
-      : Math.abs(bgIntensity - 0.96) < 0.08 && Math.abs(bgBlur - 46) < 12
-        ? 'aurora'
-        : Math.abs(bgIntensity - 0.78) < 0.08 && Math.abs(bgBlur - 68) < 12
-          ? 'balanced'
-          : null;
+  const hasSpatialColorActive =
+    studio.spatialRoom !== 'off' ||
+    Math.abs(studio.stereoWidth - 1.0) >= 0.02 ||
+    studio.crossfeedEnabled;
 
-  const activeEqPresetLabel =
-    studio.eqPresetId === 'custom'
-      ? '自定义调音'
-      : EQ_PRESETS.find((p) => p.id === studio.eqPresetId)?.name ?? '原声直出';
+  const activeBackdropPresetId: AmbientBackdropPresetId =
+    resolveActiveBackdropPresetId(bgIntensity);
+  const activeBackdropPresetMeta =
+    AMBIENT_BACKDROP_PRESETS.find((p) => p.id === activeBackdropPresetId) ??
+    AMBIENT_BACKDROP_PRESETS[1];
+
+  const activeEqPresetLabel = useMemo(() => {
+    if (studio.eqPresetId === 'custom') return '自定义';
+    if (studio.eqPresetId.startsWith('custom:')) {
+      const id = studio.eqPresetId.slice('custom:'.length);
+      return (
+        studio.customEqPresets.find((p) => p.id === id)?.name ?? '自定义预设'
+      );
+    }
+    return (
+      EQ_PRESETS.find((p) => p.id === studio.eqPresetId)?.name ?? '原声直出'
+    );
+  }, [studio.eqPresetId, studio.customEqPresets]);
+
+  const activeConcertVenueMeta = useMemo(
+    () =>
+      CONCERT_VENUES.find((v) => v.id === studio.concertVenue) ??
+      CONCERT_VENUES[1],
+    [studio.concertVenue]
+  );
+
+  const orderedConcertProfiles = useMemo(() => {
+    const rank = (id: ConcertAcousticProfile): number => {
+      const idx = CONCERT_PROFILE_DISPLAY_ORDER.indexOf(id);
+      return idx === -1 ? 99 : idx;
+    };
+    return [...CONCERT_ACOUSTIC_PROFILES].sort(
+      (a, b) => rank(a.id) - rank(b.id)
+    );
+  }, []);
+
+  const activeConcertProfileMeta = useMemo(
+    () =>
+      CONCERT_ACOUSTIC_PROFILES.find((p) => p.id === studio.concertProfile) ??
+      CONCERT_ACOUSTIC_PROFILES[0],
+    [studio.concertProfile]
+  );
+
+  const concertSeatTelemetry = useMemo(
+    () =>
+      resolveConcertSeatTelemetry(
+        studio.concertVenue,
+        { seatX: studio.concertSeatX, seatY: studio.concertSeatY },
+        studio.concertSeatDistance
+      ),
+    [
+      studio.concertVenue,
+      studio.concertSeatX,
+      studio.concertSeatY,
+      studio.concertSeatDistance,
+    ]
+  );
+
+  const concertPreviewDsp = useMemo(
+    () =>
+      computeConcertDspParams(
+        {
+          enabled: true,
+          venue: studio.concertVenue,
+          profile: studio.concertProfile,
+          presence: studio.concertPresence,
+          bassPunch: studio.concertBassPunch,
+          seatDistance: studio.concertSeatDistance,
+          crowdLevel: studio.concertCrowdLevel,
+          seatX: studio.concertSeatX,
+          seatY: studio.concertSeatY,
+        },
+        false
+      ),
+    [
+      studio.concertVenue,
+      studio.concertProfile,
+      studio.concertPresence,
+      studio.concertBassPunch,
+      studio.concertSeatDistance,
+      studio.concertCrowdLevel,
+      studio.concertSeatX,
+      studio.concertSeatY,
+    ]
+  );
+
+  const defaultVenueSeat = useMemo(
+    () => getDefaultSeatForVenue(studio.concertVenue),
+    [studio.concertVenue]
+  );
+
+  const isConcertAtDefaultSeat =
+    Math.hypot(
+      studio.concertSeatX - defaultVenueSeat.seatX,
+      studio.concertSeatY - defaultVenueSeat.seatY
+    ) < 0.03;
+
+  const defaultConcertProfile: ConcertAcousticProfile =
+    CONCERT_MODE_DEFAULTS.profile ?? 'classic';
+
+  const concertCustomized =
+    studio.concertVenue !== CONCERT_MODE_DEFAULTS.venue ||
+    studio.concertProfile !== defaultConcertProfile ||
+    !isConcertAtDefaultSeat ||
+    Math.abs(studio.concertPresence - CONCERT_MODE_DEFAULTS.presence) > 0.005 ||
+    Math.abs(studio.concertBassPunch - CONCERT_MODE_DEFAULTS.bassPunch) > 0.005 ||
+    Math.abs(studio.concertSeatDistance - CONCERT_MODE_DEFAULTS.seatDistance) >
+      0.005 ||
+    Math.abs(studio.concertCrowdLevel - CONCERT_MODE_DEFAULTS.crowdLevel) >
+      0.005;
+
+  const concertTotalPreDelayMs = Math.round(
+    concertPreviewDsp.reverb.totalPreDelaySec * 1000
+  );
+  const concertDirectFlightMs = Math.round(
+    (concertSeatTelemetry.stageDistanceMeters / CONCERT_SPEED_OF_SOUND_MPS) *
+      1000
+  );
+  const concertBinauralDeg = Math.round(concertSeatTelemetry.binauralAzimuthDeg);
+  const concertBinauralText =
+    Math.abs(concertBinauralDeg) <= 2
+      ? '居中 0°'
+      : concertBinauralDeg < 0
+        ? `偏左 ${concertBinauralDeg}°`
+        : `偏右 +${concertBinauralDeg}°`;
+  const concertBinauralCursorPct = Math.max(
+    4,
+    Math.min(96, 50 + (concertSeatTelemetry.binauralAzimuthDeg / 65) * 46)
+  );
+  const concertCompassDeg = Math.round(concertSeatTelemetry.compassAngleDeg);
+  const concertCompassSignedText =
+    concertCompassDeg > 0 ? `+${concertCompassDeg}°` : `${concertCompassDeg}°`;
+
+  const hasEqColorActive =
+    studio.eqEnabled &&
+    (studio.eqPresetId !== 'flat' ||
+      studio.eqGains.some((g) => Math.abs(g) >= 0.05));
+
+  const hasSpaceFeatureActive =
+    (!studio.concertModeEnabled && hasSpatialColorActive) ||
+    studio.loudnessMode !== 'off' ||
+    crossfadeSec > 0 ||
+    Math.abs(playbackRate - 1) >= 0.02 ||
+    hasActiveSleepTimer;
+
+  const activeDspModulesCount =
+    (hasEqColorActive ? 1 : 0) +
+    (studio.concertModeEnabled ? 1 : 0) +
+    (!studio.concertModeEnabled && hasSpatialColorActive ? 1 : 0) +
+    (studio.loudnessMode !== 'off' ? 1 : 0);
+
+  // Unified SettingsSegmented option arrays
+  const mainTabOptions = useMemo<ReadonlyArray<SettingsSegmentedOption<StudioTabId>>>(
+    () => [
+      {
+        id: 'eq',
+        label: '声场调音',
+        leading: <SlidersHorizontal className="h-3.5 w-3.5" />,
+        trailing:
+          studio.masterBypassed ? (
+            <span
+              aria-hidden="true"
+              className="h-1.5 w-1.5 rounded-full bg-[var(--tone-warn-fg)]"
+            />
+          ) : activeDspModulesCount > 0 ? (
+            <span
+              aria-hidden="true"
+              className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]"
+            />
+          ) : undefined,
+      },
+      {
+        id: 'ambient',
+        label: '氛围白噪音',
+        leading: <CloudRain className="h-3.5 w-3.5" />,
+        trailing:
+          studio.activeAmbientCount > 0 ? (
+            <span
+              className={`rounded-full px-1.5 py-[0.5px] font-mono text-[9.5px] font-semibold tabular-nums ${
+                studio.ambientMuted
+                  ? 'bg-[var(--tone-err-bg)] text-[var(--tone-err-fg)]'
+                  : 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+              }`}
+            >
+              {studio.ambientMuted ? '静' : studio.activeAmbientCount}
+            </span>
+          ) : undefined,
+      },
+      {
+        id: 'archive',
+        label: '档案与海报',
+        leading: <ImageIcon className="h-3.5 w-3.5" />,
+      },
+    ],
+    [
+      studio.masterBypassed,
+      studio.activeAmbientCount,
+      studio.ambientMuted,
+      activeDspModulesCount,
+    ]
+  );
+
+  const tuningSubviewOptions = useMemo<
+    ReadonlyArray<SettingsSegmentedOption<TuningSubviewId>>
+  >(
+    () => [
+      {
+        id: 'concert',
+        label: '演唱会现场',
+        leading: (
+          <span
+            aria-hidden="true"
+            className={`h-1.5 w-1.5 rounded-full ${
+              studio.concertModeEnabled && studio.masterBypassed
+                ? 'bg-[var(--tone-warn-fg)]'
+                : studio.concertModeEnabled
+                  ? 'bg-[var(--accent)] shadow-[0_0_6px_var(--accent-glow)]'
+                  : 'bg-[var(--text-muted)]'
+            }`}
+          />
+        ),
+        trailing: studio.concertModeEnabled ? (
+          <span className="hidden text-[10.5px] font-normal text-[var(--text-tertiary)] sm:inline">
+            · {activeConcertVenueMeta.shortName}
+          </span>
+        ) : undefined,
+      },
+      {
+        id: 'eq',
+        label: '10 段均衡器',
+        leading: (
+          <span
+            aria-hidden="true"
+            className={`h-1.5 w-1.5 rounded-full ${
+              hasEqColorActive && studio.masterBypassed
+                ? 'bg-[var(--tone-warn-fg)]'
+                : hasEqColorActive
+                  ? 'bg-[var(--accent)] shadow-[0_0_6px_var(--accent-glow)]'
+                  : 'bg-[var(--text-muted)]'
+            }`}
+          />
+        ),
+        trailing: studio.eqEnabled ? (
+          <span className="hidden max-w-[74px] truncate text-[10.5px] font-normal text-[var(--text-tertiary)] sm:inline">
+            · {activeEqPresetLabel}
+          </span>
+        ) : undefined,
+      },
+      {
+        id: 'space',
+        label: '空间与播控',
+        leading: (
+          <span
+            aria-hidden="true"
+            className={`h-1.5 w-1.5 rounded-full ${
+              hasActiveSleepTimer
+                ? `bg-[var(--tone-warn-fg)] ${isSleepWarmBreathing && !prefersReducedMotion ? 'animate-pulse' : ''}`
+                : hasSpaceFeatureActive && !studio.masterBypassed
+                  ? 'bg-[var(--accent-secondary)]'
+                  : 'bg-[var(--text-muted)]'
+            }`}
+          />
+        ),
+        trailing: hasActiveSleepTimer ? (
+          <span className="hidden font-mono text-[10px] font-medium tabular-nums text-[var(--tone-warn-fg)] sm:inline">
+            · {crossTabSleepBadgeText}
+          </span>
+        ) : undefined,
+      },
+    ],
+    [
+      studio.concertModeEnabled,
+      studio.masterBypassed,
+      studio.eqEnabled,
+      activeConcertVenueMeta.shortName,
+      hasEqColorActive,
+      activeEqPresetLabel,
+      hasActiveSleepTimer,
+      isSleepWarmBreathing,
+      prefersReducedMotion,
+      hasSpaceFeatureActive,
+      crossTabSleepBadgeText,
+    ]
+  );
+
+  const concertVenueOptions = useMemo<
+    ReadonlyArray<SettingsSegmentedOption<ConcertVenueId>>
+  >(
+    () =>
+      CONCERT_VENUES.map((venue) => ({
+        id: venue.id,
+        label: CONCERT_VENUE_COMPACT_LABELS[venue.id],
+        title: `${venue.name}（${venue.capacityLabel} · ${venue.durationSec}s 尾音 · ${venue.preDelayMs}ms 预延迟）`,
+      })),
+    []
+  );
+
+  const concertProfileOptions = useMemo<
+    ReadonlyArray<SettingsSegmentedOption<ConcertAcousticProfile>>
+  >(
+    () =>
+      orderedConcertProfiles.map((profile) => {
+        const ProfileIcon =
+          CONCERT_PROFILE_ICONS[profile.id] ?? AudioWaveform;
+        return {
+          id: profile.id,
+          label: profile.name,
+          leading: <ProfileIcon className="h-3 w-3 opacity-85" />,
+          title: `${profile.name}（${profile.badge}）— ${profile.desc}`,
+        };
+      }),
+    [orderedConcertProfiles]
+  );
+
+  const spatialRoomOptions = useMemo<
+    ReadonlyArray<SettingsSegmentedOption<SpatialRoomPreset>>
+  >(
+    () =>
+      SPATIAL_ROOM_PRESETS.map((room) => ({
+        id: room.id,
+        label: room.name,
+        title: room.desc,
+      })),
+    []
+  );
+
+  const loudnessOptions = useMemo(
+    () =>
+      LOUDNESS_MODES.map((m) => ({
+        id: m.id,
+        label: m.name,
+        title: m.desc,
+      })),
+    []
+  );
+
+  const backdropOptions = useMemo<
+    ReadonlyArray<SettingsSegmentedOption<AmbientBackdropPresetId>>
+  >(
+    () =>
+      AMBIENT_BACKDROP_PRESETS.map((preset) => ({
+        id: preset.id,
+        label: preset.label,
+        title: preset.desc,
+      })),
+    []
+  );
+
+  const posterAspectOptions = useMemo<
+    ReadonlyArray<SettingsSegmentedOption<PosterAspectRatio>>
+  >(
+    () =>
+      POSTER_ASPECTS.map((ar) => ({
+        id: ar.id,
+        label: ar.label,
+      })),
+    []
+  );
+
+  const posterFontScaleOptions = useMemo<
+    ReadonlyArray<SettingsSegmentedOption<PosterFontScaleId>>
+  >(
+    () =>
+      POSTER_FONT_SCALES.map((sc) => ({
+        id: sc.id,
+        label: sc.shortLabel,
+        title: sc.label,
+      })),
+    []
+  );
+
+  const posterAlignOptions = useMemo<
+    ReadonlyArray<SettingsSegmentedOption<PosterTextAlignId>>
+  >(
+    () =>
+      POSTER_ALIGNMENTS.map((al) => ({
+        id: al.id,
+        label: al.id === 'auto' ? '默认' : al.label,
+        title: al.label,
+      })),
+    []
+  );
 
   if (typeof document === 'undefined') return null;
 
-  return createPortal(
-    <AnimatePresence>
-      {open && (
-        <motion.div
-          key="audio-studio-backdrop"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.18 }}
-          onClick={onClose}
-          className="fixed inset-0 z-[80] flex items-center justify-center p-4 md:p-6 select-none"
-          style={{
-            background:
-              themeMode === 'light'
-                ? 'rgba(18, 24, 42, 0.24)'
-                : 'rgba(4, 6, 14, 0.56)',
-            backdropFilter: 'blur(12px)',
-            WebkitBackdropFilter: 'blur(12px)',
-          }}
-        >
-          <motion.div
-            key="audio-studio-panel"
-            role="dialog"
-            aria-modal="true"
-            aria-label="流光工坊 Scaiom Studio"
-            onClick={(e) => e.stopPropagation()}
-            initial={
-              prefersReducedMotion
-                ? { opacity: 0 }
-                : { opacity: 0, scale: 0.95, y: 12 }
-            }
-            animate={
-              prefersReducedMotion
-                ? { opacity: 1 }
-                : { opacity: 1, scale: 1, y: 0 }
-            }
-            exit={
-              prefersReducedMotion
-                ? { opacity: 0 }
-                : { opacity: 0, scale: 0.96, y: 8 }
-            }
-            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-            className="relative flex max-h-[min(89vh,744px)] w-[min(94vw,960px)] flex-col overflow-hidden rounded-[26px]"
-            style={{
-              background:
-                themeMode === 'light'
-                  ? 'linear-gradient(155deg, rgba(252,253,255,0.95) 0%, rgba(242,245,252,0.94) 100%)'
-                  : 'linear-gradient(155deg, rgba(20,24,39,0.94) 0%, rgba(13,16,28,0.96) 100%)',
-              border: '1px solid var(--glass-border-strong)',
-              backdropFilter: 'blur(42px) saturate(190%)',
-              WebkitBackdropFilter: 'blur(42px) saturate(190%)',
-              boxShadow:
-                themeMode === 'light'
-                  ? 'inset 0 1px 0 rgba(255,255,255,0.95), 0 28px 70px rgba(18,28,54,0.18)'
-                  : 'inset 0 1px 0 rgba(255,255,255,0.16), 0 32px 84px rgba(0,0,0,0.62)',
-            }}
-          >
-            {/* Subtle top ambient accent halo */}
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute -top-24 left-1/2 h-48 w-[520px] -translate-x-1/2 rounded-full opacity-25 blur-3xl"
-              style={{
-                background: `radial-gradient(circle, ${accentPalette[1] || 'var(--accent)'} 0%, transparent 70%)`,
+  return (
+    <>
+      {createPortal(
+        <AnimatePresence>
+          {open && (
+            <motion.div
+              key="audio-studio-backdrop"
+              initial={{ opacity: 0 }}
+              animate={{
+                opacity: 1,
+                transition: {
+                  duration: prefersReducedMotion ? 0.08 : 0.18,
+                  ease: EASE_OUT_CUBIC,
+                },
               }}
-            />
-
-            {/* ============================================================= */}
-            {/* HEADER: Brand + 3-Tab Segmented Pill + Quick Actions          */}
-            {/* ============================================================= */}
-            <header className="relative z-10 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--glass-border)] px-5 py-3.5">
-              {/* Brand */}
-              <div className="flex items-center gap-2.5">
+              exit={{
+                opacity: 0,
+                transition: {
+                  duration: prefersReducedMotion ? 0.06 : 0.12,
+                  ease: EASE_OUT_CUBIC,
+                },
+              }}
+              onMouseDown={(e) => {
+                backdropPointerDownOnSelfRef.current =
+                  e.target === e.currentTarget;
+              }}
+              onClick={(e) => {
+                if (
+                  backdropPointerDownOnSelfRef.current &&
+                  e.target === e.currentTarget
+                ) {
+                  onClose();
+                }
+                backdropPointerDownOnSelfRef.current = false;
+              }}
+              className="fixed inset-0 z-[80] flex items-center justify-center p-3.5 md:p-5 select-none"
+              style={{
+                background: 'var(--bg-overlay)',
+                backdropFilter: 'blur(14px) saturate(150%)',
+                WebkitBackdropFilter: 'blur(14px) saturate(150%)',
+              }}
+            >
+              <motion.div
+                key="audio-studio-panel"
+                role="dialog"
+                aria-modal="true"
+                aria-label="流光工坊 Scaiom Studio"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+                initial={
+                  prefersReducedMotion
+                    ? { opacity: 0 }
+                    : { opacity: 0, scale: 0.96, y: 8 }
+                }
+                animate={
+                  prefersReducedMotion
+                    ? { opacity: 1, transition: { duration: 0.08 } }
+                    : {
+                        opacity: 1,
+                        scale: 1,
+                        y: 0,
+                        transition: { duration: 0.22, ease: EASE_OUT_CUBIC },
+                      }
+                }
+                exit={
+                  prefersReducedMotion
+                    ? { opacity: 0, transition: { duration: 0.06 } }
+                    : {
+                        opacity: 0,
+                        scale: 0.975,
+                        y: 4,
+                        transition: { duration: 0.14, ease: EASE_OUT_CUBIC },
+                      }
+                }
+                className="relative flex h-[min(92vh,840px)] w-[min(96vw,1180px)] flex-col overflow-hidden rounded-[26px]"
+                style={{
+                  background: 'var(--glass-modal-bg)',
+                  border: '1px solid var(--glass-border-strong)',
+                  backdropFilter: 'blur(40px) saturate(195%)',
+                  WebkitBackdropFilter: 'blur(40px) saturate(195%)',
+                  boxShadow:
+                    'var(--glass-highlight), var(--glass-shadow-float)',
+                  transformOrigin: 'center center',
+                }}
+              >
+                {/* Subtle Top Ambient Halo */}
                 <div
-                  className="flex h-9 w-9 items-center justify-center rounded-[13px] border border-[var(--glass-border-strong)]"
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -top-24 left-1/2 h-44 w-[520px] -translate-x-1/2 rounded-full opacity-20 blur-3xl"
                   style={{
-                    background:
-                      'linear-gradient(135deg, var(--accent-soft) 0%, rgba(142,168,255,0.22) 100%)',
-                    boxShadow: 'var(--glass-highlight), 0 4px 16px -4px var(--accent-glow)',
+                    background: `radial-gradient(circle, ${accentPalette[1] || 'var(--accent)'} 0%, transparent 70%)`,
                   }}
-                >
-                  <Sparkles className="h-[17px] w-[17px] text-[var(--accent)]" />
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)] leading-none">
+                />
+
+                {/* ========================================================= */}
+                {/* UNIFIED HEADER: Brand + SettingsSegmented + Global A/B    */}
+                {/* ========================================================= */}
+                <header className="relative z-10 grid shrink-0 grid-cols-[1fr_auto] items-center gap-x-3 gap-y-2.5 border-b border-[var(--glass-border)] px-5 py-3 md:grid-cols-[1fr_auto_1fr]">
+                  {/* Left: Brand Glyph + Title + At Most 1 Minimal Status Micro-Pill */}
+                  <div className="flex min-w-0 items-center gap-2.5 justify-self-start">
+                    <div
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[11px] border border-[var(--glass-border-strong)]"
+                      style={{
+                        background:
+                          'linear-gradient(135deg, var(--accent-soft) 0%, color-mix(in oklab, var(--accent-secondary) 20%, transparent) 100%)',
+                        boxShadow:
+                          'var(--glass-highlight), 0 4px 14px -4px var(--accent-glow)',
+                      }}
+                    >
+                      <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+                    </div>
+                    <h2 className="whitespace-nowrap text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
                       流光工坊
                     </h2>
-                    <span className="rounded-md border border-[var(--glass-border)] bg-[var(--glass-bg)] px-1.5 py-0.5 text-[10px] font-medium tracking-wide text-[var(--text-tertiary)]">
-                      Scaiom Studio
-                    </span>
-                  </div>
-                  <p className="mt-1 text-[11px] text-[var(--text-tertiary)] leading-none">
-                    声场调音 · 本地白噪音 · 听歌档案与歌词海报
-                  </p>
-                </div>
-              </div>
 
-              {/* Center 3-Tab Switcher */}
-              <div
-                role="tablist"
-                aria-label="流光工坊功能标签"
-                className="relative inline-flex items-center gap-1 rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-1"
-              >
-                {(
-                  [
-                    {
-                      id: 'eq' as StudioTabId,
-                      label: '声场调音',
-                      icon: SlidersHorizontal,
-                      badge: studio.eqEnabled ? 'ON' : null,
-                    },
-                    {
-                      id: 'ambient' as StudioTabId,
-                      label: '氛围白噪音',
-                      icon: CloudRain,
-                      badge:
-                        studio.activeAmbientCount > 0
-                          ? studio.ambientMuted
-                            ? '静音'
-                            : `${studio.activeAmbientCount}轨`
-                          : null,
-                    },
-                    {
-                      id: 'archive' as StudioTabId,
-                      label: '档案与海报',
-                      icon: ImageIcon,
-                      badge: null,
-                    },
-                  ] as const
-                ).map((tab) => {
-                  const active = activeTab === tab.id;
-                  const Icon = tab.icon;
-                  return (
+                    {/* Single restrained live status micro-pill */}
+                    {studio.masterBypassed ? (
+                      <span
+                        className={`hidden items-center gap-1.5 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10.5px] font-medium xl:inline-flex ${SETTINGS_TONE.warn.badge}`}
+                      >
+                        <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                        <span>原声直通</span>
+                      </span>
+                    ) : hasActiveSleepTimer ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleSelectTab('eq');
+                          handleSelectTuningSubview('space');
+                        }}
+                        title="睡眠定时进行中，点击查看"
+                        className={`btn-press hidden items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums xl:inline-flex ${SETTINGS_TONE.warn.badge}`}
+                      >
+                        <Timer className="h-3 w-3 shrink-0" />
+                        <span>{crossTabSleepBadgeText}</span>
+                      </button>
+                    ) : studio.concertModeEnabled ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleSelectTab('eq');
+                          handleSelectTuningSubview('concert');
+                        }}
+                        title={`演唱会现场开启：${activeConcertVenueMeta.name} · ${activeConcertProfileMeta.name}`}
+                        className="btn-press hidden items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-ink)] xl:inline-flex"
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)] ${
+                            !prefersReducedMotion ? 'animate-pulse' : ''
+                          }`}
+                        />
+                        <span>{activeConcertVenueMeta.shortName}</span>
+                      </button>
+                    ) : activeDspModulesCount > 0 ? (
+                      <span className="hidden items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-tertiary)] xl:inline-flex">
+                        <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+                        <span>{activeDspModulesCount} 项音效</span>
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {/* Center: Global SettingsSegmented 3-Tab Switcher */}
+                  <div className="col-span-2 order-3 flex justify-center md:col-span-1 md:order-2 md:justify-self-center">
+                    <SettingsSegmented
+                      options={mainTabOptions}
+                      value={activeTab}
+                      onChange={handleSelectTab}
+                      layoutId="scaiom-studio-main-tab"
+                      ariaLabel="流光工坊主视图切换"
+                      size="md"
+                      className="w-full justify-between md:w-auto"
+                      buttonClassName="flex-1 md:flex-initial"
+                    />
+                  </div>
+
+                  {/* Right: Global A/B Original Blind-Compare + Refined Icon Utilities */}
+                  <div className="order-2 flex shrink-0 items-center gap-1.5 justify-self-end md:order-3">
                     <button
-                      key={tab.id}
                       type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => setActiveTab(tab.id)}
-                      className={`btn-press relative flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12.5px] font-medium transition-colors ${
-                        active
-                          ? 'text-[var(--text-primary)]'
-                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      aria-pressed={studio.masterBypassed}
+                      title="短按锁定全链路原声直通 · 长按 >220ms 瞬时盲听对比（快捷键 B）"
+                      onPointerDown={handleAbPointerDown}
+                      onPointerUp={handleAbPointerUp}
+                      onPointerCancel={() => cancelAbMomentaryHold(true)}
+                      onKeyDown={handleAbKeyDown}
+                      className={`btn-press inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 text-[11.5px] font-medium transition-[background-color,border-color,color,box-shadow] duration-150 ${
+                        studio.masterBypassed
+                          ? `${SETTINGS_TONE.warn.badge} shadow-[0_0_16px_-4px_rgba(245,158,11,0.4)]`
+                          : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
                       }`}
                     >
-                      {active && (
-                        <motion.span
-                          layoutId="scaiom-studio-active-tab"
-                          transition={{
-                            type: 'spring',
-                            stiffness: 420,
-                            damping: 32,
-                          }}
-                          className="absolute inset-0 rounded-xl border border-[var(--glass-border-strong)] bg-[var(--glass-bg-active)]"
-                          style={{
-                            boxShadow:
-                              'var(--glass-highlight), 0 4px 14px -4px rgba(0,0,0,0.25)',
-                          }}
-                        />
-                      )}
-                      <Icon className="relative z-10 h-3.5 w-3.5" />
-                      <span className="relative z-10">{tab.label}</span>
-                      {tab.badge && (
-                        <span
-                          className="relative z-10 rounded-full px-1.5 py-[1px] text-[9.5px] font-semibold"
-                          style={{
-                            background: 'var(--accent-soft)',
-                            color: 'var(--accent)',
-                          }}
-                        >
-                          {tab.badge}
-                        </span>
-                      )}
+                      <span
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                          studio.masterBypassed
+                            ? `bg-current ${!prefersReducedMotion ? 'animate-pulse' : ''}`
+                            : studio.hasActiveDsp
+                              ? 'bg-[var(--accent)]'
+                              : 'bg-[var(--text-muted)]'
+                        }`}
+                      />
+                      <span>
+                        {studio.masterBypassed
+                          ? abMomentaryHolding
+                            ? '瞬时原声'
+                            : '原声中'
+                          : 'A/B 原声'}
+                      </span>
+                      <kbd className="kbd-cap hidden sm:inline-flex">B</kbd>
                     </button>
-                  );
-                })}
-              </div>
 
-              {/* Right Quick Shortcuts & Close */}
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => void handleLaunchQuickFm()}
-                  title="立即播放私人漫游 FM"
-                  className="btn-press inline-flex items-center gap-1.5 rounded-xl border border-[var(--glass-border)] bg-[var(--glass-bg)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  {fmLaunching ? (
-                    <Disc3 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
-                  ) : (
-                    <Radio className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  )}
-                  <span className="hidden sm:inline">漫游 FM</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    setLyricsOpen(true);
-                  }}
-                  title="展开全屏沉浸歌词舞台"
-                  className="btn-press inline-flex items-center gap-1.5 rounded-xl border border-[var(--glass-border)] bg-[var(--glass-bg)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <Maximize2 className="h-3.5 w-3.5 text-[var(--accent-secondary)]" />
-                  <span className="hidden sm:inline">沉浸词</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    setThemeMode(themeMode === 'dark' ? 'light' : 'dark')
-                  }
-                  title={themeMode === 'dark' ? '切换至日光浅色外观' : '切换至深邃暗色外观'}
-                  aria-label="切换深浅外观"
-                  className="btn-press flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  {themeMode === 'dark' ? (
-                    <Sun className="h-3.5 w-3.5" />
-                  ) : (
-                    <Moon className="h-3.5 w-3.5" />
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onClose}
-                  aria-label="关闭流光工坊"
-                  className="btn-press flex h-8 w-8 items-center justify-center rounded-xl text-[var(--text-tertiary)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </header>
-
-            {/* ============================================================= */}
-            {/* BODY: 3 Rich Functional Studio Tabs                           */}
-            {/* ============================================================= */}
-            <div className="relative z-10 min-h-0 flex-1 overflow-y-auto px-5 py-4">
-              {/* ----------------------------------------------------------- */}
-              {/* TAB 1 · 声场调音（10-Band EQ + Spectrum + Sleep Timer）       */}
-              {/* ----------------------------------------------------------- */}
-              {activeTab === 'eq' && (
-                <div className="space-y-4">
-                  {/* 10-Band Graphic Equalizer Panel */}
-                  <section className="rounded-[22px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-4 space-y-3.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2.5">
-                        <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                          10 段母带级均衡器
-                        </h3>
-                        <span
-                          className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                          style={{
-                            background: studio.eqEnabled
-                              ? 'var(--accent-soft)'
-                              : 'var(--glass-bg)',
-                            color: studio.eqEnabled
-                              ? 'var(--accent)'
-                              : 'var(--text-tertiary)',
-                            border: '1px solid var(--glass-border)',
-                          }}
-                        >
-                          {studio.eqEnabled
-                            ? `已生效 · ${activeEqPresetLabel}`
-                            : '直通旁路 · 原声输出'}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => audioStudio.resetEq()}
-                          className="btn-press inline-flex items-center gap-1 rounded-xl border border-[var(--glass-border)] bg-[var(--glass-bg)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
-                        >
-                          <RotateCcw className="h-3 w-3" />
-                          <span>重置归零</span>
-                        </button>
-
-                        {/* Master EQ Toggle Switch */}
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={studio.eqEnabled}
-                          onClick={() =>
-                            audioStudio.setEqEnabled(!studio.eqEnabled)
-                          }
-                          className="btn-press inline-flex items-center gap-2 rounded-full border border-[var(--glass-border-strong)] px-2.5 py-1 text-[11.5px] font-medium transition-colors"
-                          style={{
-                            background: studio.eqEnabled
-                              ? 'var(--accent-soft)'
-                              : 'var(--glass-bg)',
-                            color: studio.eqEnabled
-                              ? 'var(--accent)'
-                              : 'var(--text-secondary)',
-                          }}
-                        >
-                          <span>{studio.eqEnabled ? 'EQ 开启' : 'EQ 关闭'}</span>
-                          <span
-                            className={`relative flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
-                              studio.eqEnabled
-                                ? 'bg-[var(--accent)]'
-                                : 'bg-[var(--progress-track)]'
-                            }`}
-                          >
-                            <span
-                              className={`h-3 w-3 rounded-full bg-white shadow transition-transform ${
-                                studio.eqEnabled
-                                  ? 'translate-x-3'
-                                  : 'translate-x-0'
-                              }`}
-                            />
-                          </span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* 5 One-Click Tuning Presets */}
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {EQ_PRESETS.map((preset) => {
-                        const isSelected = studio.eqPresetId === preset.id;
-                        return (
-                          <button
-                            key={preset.id}
-                            type="button"
-                            title={preset.desc}
-                            onClick={() => audioStudio.applyEqPreset(preset.id)}
-                            className={`btn-press rounded-xl border px-3 py-1.5 text-[12px] font-medium transition-all ${
-                              isSelected
-                                ? 'border-[var(--accent-glow)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
-                                : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
-                            }`}
-                          >
-                            {preset.name}
-                          </button>
-                        );
-                      })}
-                      {studio.eqPresetId === 'custom' && (
-                        <span className="rounded-xl border border-dashed border-[var(--accent-glow)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)]">
-                          自定义曲线
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Live 60fps FFT Spectrum + EQ Curve */}
-                    <RealTimeSpectrumCanvas
-                      eqEnabled={studio.eqEnabled}
-                      eqGains={studio.eqGains}
-                      isPlaying={isPlaying}
-                      themeMode={themeMode}
-                      accentPalette={accentPalette}
+                    <span
+                      aria-hidden="true"
+                      className="mx-0.5 hidden h-4 w-px bg-[var(--glass-border)] sm:block"
                     />
 
-                    {/* 10 Vertical Faders (31Hz ~ 16kHz) */}
-                    <div className="grid grid-cols-10 gap-1 pt-1">
-                      {EQ_LABELS.map((freqLabel, idx) => (
-                        <EqVerticalSlider
-                          key={freqLabel}
-                          index={idx}
-                          label={freqLabel}
-                          gain={studio.eqGains[idx] ?? 0}
-                          enabled={studio.eqEnabled}
-                          onChange={(db) => audioStudio.setEqBandGain(idx, db)}
-                        />
-                      ))}
-                    </div>
-                  </section>
+                    <button
+                      type="button"
+                      onClick={() => void handleLaunchQuickFm()}
+                      title="私人漫游 FM"
+                      aria-label="私人漫游 FM"
+                      className="btn-press-icon flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--accent)]"
+                    >
+                      {fmLaunching ? (
+                        <Disc3 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                      ) : (
+                        <Radio className="h-3.5 w-3.5" />
+                      )}
+                    </button>
 
-                  {/* Bottom Utility Grid: Sleep Timer + Ambient Appearance */}
-                  <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-                    {/* Sleep Timer Card */}
-                    <section className="rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-3.5 space-y-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-primary)]">
-                          <Timer className="h-4 w-4 text-[var(--vip-gold)]" />
-                          <span>睡眠定时渐弱停止</span>
-                        </div>
-                        {hasActiveSleepTimer ? (
-                          <button
-                            type="button"
-                            onClick={clearSleepTimer}
-                            className="btn-press inline-flex items-center gap-1 rounded-full bg-[var(--vip-gold-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--vip-gold)] hover:opacity-85"
-                          >
-                            <span className="tabular-nums">
-                              {sleepTimerEndAt
-                                ? `${formatCountdown(remainingTimerMs)} 后停止`
-                                : '播完本首停止'}
-                            </span>
-                            <X className="h-3 w-3" />
-                          </button>
-                        ) : (
-                          <span className="text-[11px] text-[var(--text-tertiary)]">
-                            末尾 5 秒平滑渐弱
-                          </span>
-                        )}
-                      </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        setLyricsOpen(true);
+                      }}
+                      title="展开歌词舞台"
+                      aria-label="展开歌词舞台"
+                      className="btn-press-icon flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--accent-secondary)]"
+                    >
+                      <Maximize2 className="h-3.5 w-3.5" />
+                    </button>
 
-                      <div className="grid grid-cols-4 gap-1.5">
-                        {SLEEP_PRESETS.map((item) => (
-                          <button
-                            key={item.minutes}
-                            type="button"
-                            onClick={() => setSleepTimerMinutes(item.minutes)}
-                            className="btn-press rounded-xl border border-[var(--glass-border)] bg-[var(--glass-bg)] py-1.5 text-[12px] font-medium text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
-                          >
-                            {item.label}
-                          </button>
-                        ))}
-                      </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setThemeMode(themeMode === 'dark' ? 'light' : 'dark')
+                      }
+                      title={
+                        themeMode === 'dark'
+                          ? '切换至日光浅色外观'
+                          : '切换至深邃暗色外观'
+                      }
+                      aria-label="切换深浅外观"
+                      className="btn-press-icon flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      {themeMode === 'dark' ? (
+                        <Sun className="h-3.5 w-3.5" />
+                      ) : (
+                        <Moon className="h-3.5 w-3.5" />
+                      )}
+                    </button>
 
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setSleepTimerAfterCurrent(!sleepTimerAfterCurrent)
-                        }
-                        className={`btn-press flex w-full items-center justify-between rounded-xl border px-3 py-1.5 text-[12px] transition-colors ${
-                          sleepTimerAfterCurrent
-                            ? 'border-amber-300/40 bg-[var(--vip-gold-soft)] text-[var(--vip-gold)] font-medium'
-                            : 'border-[var(--glass-border)] bg-transparent text-[var(--text-secondary)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        <span>播完当前歌曲后停止（同步停白噪音）</span>
-                        <span className="text-[10.5px] opacity-85">
-                          {sleepTimerAfterCurrent ? '已开启' : '点击开启'}
-                        </span>
-                      </button>
-                    </section>
-
-                    {/* Ambient Atmosphere & Theme Card */}
-                    <section className="rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-3.5 space-y-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                          流光氛围与外观
-                        </span>
-                        <div className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] p-0.5">
-                          <button
-                            type="button"
-                            onClick={() => setThemeMode('dark')}
-                            className={`btn-press inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
-                              themeMode === 'dark'
-                                ? 'bg-[var(--glass-bg-active)] text-[var(--text-primary)]'
-                                : 'text-[var(--text-tertiary)] hover:text-[var(--text-primary)]'
-                            }`}
-                          >
-                            <Moon className="h-3 w-3" />
-                            <span>深邃</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setThemeMode('light')}
-                            className={`btn-press inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
-                              themeMode === 'light'
-                                ? 'bg-[var(--glass-bg-active)] text-[var(--text-primary)]'
-                                : 'text-[var(--text-tertiary)] hover:text-[var(--text-primary)]'
-                            }`}
-                          >
-                            <Sun className="h-3 w-3" />
-                            <span>日光</span>
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-3 gap-2">
-                        {AMBIENT_BACKDROP_PRESETS.map((preset) => {
-                          const active = activeBackdropPresetId === preset.id;
-                          return (
-                            <button
-                              key={preset.id}
-                              type="button"
-                              onClick={() => {
-                                setBgIntensity(preset.bgIntensity);
-                                setBgBlur(preset.bgBlur);
-                              }}
-                              className={`btn-press rounded-xl border px-2 py-2 text-center transition-colors ${
-                                active
-                                  ? 'border-[var(--accent-glow)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
-                                  : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
-                              }`}
-                            >
-                              <p className="text-[12px] font-medium leading-tight">
-                                {preset.label}
-                              </p>
-                              <p className="mt-0.5 text-[10px] text-[var(--text-tertiary)]">
-                                {preset.desc}
-                              </p>
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      <div className="flex items-center justify-between pt-0.5 text-[10.5px] text-[var(--text-tertiary)]">
-                        <span>Space 播停 · ←/→ 5秒 · 双击 EQ 推子归零</span>
-                        <span className="rounded-md border border-[var(--glass-border)] bg-[var(--glass-bg)] px-1.5 py-0.5 font-mono text-[10px]">
-                          Ctrl+K
-                        </span>
-                      </div>
-                    </section>
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      title="关闭流光工坊 (Esc)"
+                      aria-label="关闭流光工坊"
+                      className="btn-press-icon flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--text-tertiary)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
                   </div>
-                </div>
-              )}
+                </header>
 
-              {/* ----------------------------------------------------------- */}
-              {/* TAB 2 · 氛围白噪音混音台（100% 纯 Web Audio 本地程序合成）      */}
-              {/* ----------------------------------------------------------- */}
-              {activeTab === 'ambient' && (
-                <div className="space-y-4">
-                  {/* Top Master Mixer Control Bar */}
-                  <section className="flex flex-wrap items-center justify-between gap-3 rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] px-4 py-3">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                          四轨氛围白噪音混音台
-                        </h3>
-                        <span className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-tertiary)]">
-                          100% Web Audio 本地合成 · 零外链
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-[var(--text-tertiary)]">
-                        可多轨同时开启并独立调音，与当前播放音乐自由叠加混音（已开启{' '}
-                        <span className="font-medium text-[var(--text-primary)] tabular-nums">
-                          {studio.activeAmbientCount}
-                        </span>{' '}
-                        / 4 轨）
-                      </p>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      {/* Master Ambient Volume */}
-                      <div className="flex items-center gap-2 rounded-xl border border-[var(--glass-border)] bg-[var(--glass-bg)] px-3 py-1.5">
-                        <span className="text-[11px] text-[var(--text-secondary)]">
-                          整体氛围音量
-                        </span>
-                        <input
-                          type="range"
-                          min={0}
-                          max={100}
-                          value={Math.round(studio.ambientMasterVolume * 100)}
-                          aria-label="整体氛围混音量"
-                          onChange={(e) =>
-                            audioStudio.setAmbientMasterVolume(
-                              Number(e.target.value) / 100
-                            )
-                          }
-                          className="h-1.5 w-24 cursor-pointer accent-[var(--accent)]"
-                        />
-                        <span className="w-8 text-right font-mono text-[11px] tabular-nums text-[var(--text-primary)]">
-                          {Math.round(studio.ambientMasterVolume * 100)}%
-                        </span>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => audioStudio.toggleAmbientMuted()}
-                        className={`btn-press inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] font-medium transition-colors ${
-                          studio.ambientMuted
-                            ? 'border-rose-400/40 bg-rose-500/15 text-rose-400'
-                            : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        {studio.ambientMuted ? (
-                          <VolumeX className="h-3.5 w-3.5" />
-                        ) : (
-                          <Volume2 className="h-3.5 w-3.5" />
-                        )}
-                        <span>{studio.ambientMuted ? '已静音' : '一键静音'}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={studio.activeAmbientCount === 0}
-                        onClick={() => audioStudio.stopAllAmbient()}
-                        className="btn-press inline-flex items-center gap-1.5 rounded-xl border border-[var(--glass-border)] bg-[var(--glass-bg)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-40"
-                      >
-                        <Power className="h-3.5 w-3.5" />
-                        <span>全部停止</span>
-                      </button>
-                    </div>
-                  </section>
-
-                  {/* 2x2 Procedural Soundscape Cards */}
-                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-                    {AMBIENT_TRACKS.map((track) => {
-                      const state = studio.ambientTracks[track.id];
-                      const isAudible = state.enabled && !studio.ambientMuted;
-                      const pct = Math.round(state.volume * 100);
-                      return (
-                        <div
-                          key={track.id}
-                          className="relative overflow-hidden rounded-[22px] border p-4 transition-all"
-                          style={{
-                            borderColor: state.enabled
-                              ? `${track.accentHex}66`
-                              : 'var(--glass-border)',
-                            background: state.enabled
-                              ? `linear-gradient(145deg, ${track.accentHex}18 0%, var(--glass-bg) 70%)`
-                              : 'var(--glass-bg)',
-                            boxShadow: isAudible
-                              ? `var(--glass-highlight), 0 12px 30px -12px ${track.accentHex}55`
-                              : 'var(--glass-highlight)',
-                          }}
-                        >
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="flex items-center gap-3">
-                              <button
-                                type="button"
-                                onClick={() => audioStudio.toggleAmbientTrack(track.id)}
-                                aria-label={`切换 ${track.name}`}
-                                className="btn-press flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border transition-all"
-                                style={{
-                                  borderColor: state.enabled
-                                    ? `${track.accentHex}70`
-                                    : 'var(--glass-border)',
-                                  background: state.enabled
-                                    ? `${track.accentHex}26`
-                                    : 'var(--glass-bg)',
-                                  color: state.enabled
-                                    ? track.accentHex
-                                    : 'var(--text-secondary)',
-                                }}
-                              >
-                                <AmbientTrackIcon
-                                  id={track.id}
-                                  className={`h-5 w-5 ${
-                                    track.id === 'vinyl' && isAudible
-                                      ? 'animate-[spin_6s_linear_infinite]'
-                                      : ''
-                                  }`}
-                                />
-                              </button>
-
-                              <div>
-                                <div className="flex items-center gap-2">
-                                  <h4 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                                    {track.name}
-                                  </h4>
-                                  {isAudible && (
-                                    <span
-                                      aria-hidden="true"
-                                      className="inline-flex h-3 items-end gap-[2px]"
-                                    >
-                                      <span
-                                        className="w-[2.5px] h-full rounded-full animate-eq-1"
-                                        style={{ background: track.accentHex }}
-                                      />
-                                      <span
-                                        className="w-[2.5px] h-full rounded-full animate-eq-2"
-                                        style={{ background: track.accentHex }}
-                                      />
-                                      <span
-                                        className="w-[2.5px] h-full rounded-full animate-eq-3"
-                                        style={{ background: track.accentHex }}
-                                      />
-                                    </span>
-                                  )}
-                                </div>
-                                <p className="mt-0.5 text-[11px] text-[var(--text-tertiary)]">
-                                  {track.subtitle}
-                                </p>
-                              </div>
-                            </div>
-
-                            {/* Individual Track Toggle Switch */}
-                            <button
-                              type="button"
-                              role="switch"
-                              aria-checked={state.enabled}
-                              aria-label={`${track.name}开关`}
-                              onClick={() => audioStudio.toggleAmbientTrack(track.id)}
-                              className="btn-press relative flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-colors"
-                              style={{
-                                background: state.enabled
-                                  ? track.accentHex
-                                  : 'var(--progress-track)',
-                              }}
-                            >
-                              <span
-                                className={`h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${
-                                  state.enabled ? 'translate-x-5' : 'translate-x-0'
-                                }`}
-                              />
-                            </button>
-                          </div>
-
-                          {/* Independent Volume Fader */}
-                          <div className="mt-4 flex items-center gap-3">
-                            <Volume2
-                              className="h-3.5 w-3.5 shrink-0"
-                              style={{
-                                color: state.enabled
-                                  ? track.accentHex
-                                  : 'var(--text-tertiary)',
-                              }}
+                {/* ========================================================= */}
+                {/* BODY                                                      */}
+                {/* ========================================================= */}
+                <div
+                  ref={bodyScrollRef}
+                  onScroll={syncBodyScrollFade}
+                  style={buildVerticalScrollMask(bodyFade.top, bodyFade.bottom)}
+                  className="relative z-10 min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-5 py-4"
+                >
+                  <AnimatePresence
+                    mode="popLayout"
+                    initial={false}
+                    custom={tabDirection}
+                  >
+                    <motion.div
+                      key={activeTab}
+                      role="tabpanel"
+                      custom={tabDirection}
+                      variants={tabMotionVariants}
+                      initial="enter"
+                      animate="center"
+                      exit="exit"
+                      className="flex min-h-full w-full flex-col"
+                    >
+                      {/* =================================================== */}
+                      {/* TAB 1 · 声场调音（零滚动焦虑 · 三工作台子视图）        */}
+                      {/* =================================================== */}
+                      {activeTab === 'eq' && (
+                        <div className="flex flex-1 flex-col gap-3.5">
+                          {/* Secondary Workbench Navigation Bar */}
+                          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5">
+                            <SettingsSegmented
+                              options={tuningSubviewOptions}
+                              value={tuningSubview}
+                              onChange={handleSelectTuningSubview}
+                              layoutId="scaiom-studio-tuning-subview"
+                              ariaLabel="声场调音工作台切换"
+                              size="md"
                             />
-                            <div className="relative flex flex-1 items-center">
-                              <input
-                                type="range"
-                                min={0}
-                                max={100}
-                                value={pct}
-                                aria-label={`${track.name}音量`}
-                                onChange={(e) =>
-                                  audioStudio.setAmbientTrackVolume(
-                                    track.id,
-                                    Number(e.target.value) / 100
-                                  )
-                                }
-                                className="h-1.5 w-full cursor-pointer"
-                                style={{ accentColor: track.accentHex }}
-                              />
-                            </div>
-                            <span className="w-9 text-right font-mono text-[11.5px] font-medium tabular-nums text-[var(--text-secondary)]">
-                              {pct}%
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
 
-                  {/* Quick Curated Scene Presets */}
-                  <section className="flex flex-wrap items-center justify-between gap-2.5 rounded-[18px] border border-[var(--glass-border)] bg-[var(--glass-bg)] px-4 py-3">
-                    <span className="text-[12px] font-medium text-[var(--text-secondary)]">
-                      灵感混音场景
-                    </span>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {AMBIENT_SCENE_PRESETS.map((scene) => (
-                        <button
-                          key={scene.id}
-                          type="button"
-                          onClick={() => audioStudio.applyAmbientScene(scene)}
-                          className="btn-press rounded-xl border border-[var(--glass-border)] bg-[var(--glass-bg)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-glow)] hover:bg-[var(--accent-soft)]"
-                        >
-                          {scene.name}
-                        </button>
-                      ))}
-                    </div>
-                  </section>
-                </div>
-              )}
-
-              {/* ----------------------------------------------------------- */}
-              {/* TAB 3 · 听歌档案 & 高清 Canvas 歌词海报工坊                    */}
-              {/* ----------------------------------------------------------- */}
-              {activeTab === 'archive' && (
-                <div className="grid grid-cols-1 gap-4 lg:grid-cols-[0.95fr_1.15fr]">
-                  {/* LEFT COLUMN: Real Persisted Listening Archive */}
-                  <section className="flex flex-col gap-3 rounded-[22px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-4">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <BarChart3 className="h-4 w-4 text-[var(--accent)]" />
-                        <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                          听歌档案
-                        </h3>
-                        <span className="rounded-md bg-[var(--glass-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-tertiary)]">
-                          {stats.todayKey}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleResetStatsClick}
-                        className={`btn-press inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10.5px] transition-colors ${
-                          confirmResetStats
-                            ? 'bg-rose-500/20 text-rose-400 font-medium'
-                            : 'text-[var(--text-tertiary)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
-                        }`}
-                      >
-                        <Trash2 className="h-3 w-3" />
-                        <span>{confirmResetStats ? '再点确认清空' : '重置记录'}</span>
-                      </button>
-                    </div>
-
-                    {/* 3 KPI Stat Cards */}
-                    <div className="grid grid-cols-3 gap-2">
-                      <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-2.5">
-                        <p className="text-[10.5px] text-[var(--text-tertiary)]">
-                          今日听歌时长
-                        </p>
-                        <p className="mt-1 truncate text-[14px] font-semibold tabular-nums text-[var(--text-primary)]">
-                          {formatListeningDuration(stats.todayListenMs)}
-                        </p>
-                      </div>
-                      <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-2.5">
-                        <p className="text-[10.5px] text-[var(--text-tertiary)]">
-                          今日听歌数
-                        </p>
-                        <p className="mt-1 text-[14px] font-semibold tabular-nums text-[var(--text-primary)]">
-                          {stats.todayPlayCount}
-                          <span className="ml-0.5 text-[11px] font-normal text-[var(--text-secondary)]">
-                            次
-                          </span>
-                        </p>
-                        <p className="text-[9.5px] text-[var(--text-tertiary)]">
-                          {stats.todayUniqueSongCount} 首曲目
-                        </p>
-                      </div>
-                      <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-2.5">
-                        <p className="text-[10.5px] text-[var(--text-tertiary)]">
-                          累计听歌时长
-                        </p>
-                        <p className="mt-1 truncate text-[14px] font-semibold tabular-nums text-[var(--text-primary)]">
-                          {formatListeningDuration(stats.totalListenMs)}
-                        </p>
-                        <p className="text-[9.5px] text-[var(--text-tertiary)]">
-                          累计 {stats.totalPlayCount} 次
-                        </p>
-                      </div>
-                    </div>
-
-                    {/* Top 5 Most Played Songs */}
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[11.5px] font-medium text-[var(--text-secondary)]">
-                        <span className="inline-flex items-center gap-1.5">
-                          <Music2 className="h-3.5 w-3.5 text-[var(--accent)]" />
-                          <span>最常播放歌曲 Top 5</span>
-                        </span>
-                        <span className="text-[10px] text-[var(--text-tertiary)]">
-                          点击即播
-                        </span>
-                      </div>
-
-                      {stats.topSongs.length === 0 ? (
-                        <div className="rounded-2xl border border-dashed border-[var(--glass-border)] px-3 py-4 text-center text-[11.5px] text-[var(--text-tertiary)]">
-                          播放任意歌曲超过 3 秒后，将自动实时记录在此
-                        </div>
-                      ) : (
-                        <div className="space-y-1">
-                          {stats.topSongs.map((item, idx) => (
-                            <button
-                              key={item.key}
-                              type="button"
-                              onClick={() => handlePlayStatSong(item.songSnapshot)}
-                              className="btn-press group flex w-full items-center gap-2.5 rounded-xl px-2 py-1.5 text-left hover:bg-[var(--glass-bg-hover)]"
-                            >
-                              <span
-                                className={`w-4 text-center font-mono text-[11px] font-semibold tabular-nums ${
-                                  idx === 0
-                                    ? 'text-[var(--vip-gold)]'
-                                    : idx < 3
-                                      ? 'text-[var(--accent)]'
-                                      : 'text-[var(--text-tertiary)]'
-                                }`}
-                              >
-                                {idx + 1}
-                              </span>
-                              <div className="relative h-8 w-8 shrink-0 overflow-hidden rounded-lg border border-[var(--glass-border)] bg-[var(--glass-bg)]">
-                                {item.coverUrl ? (
-                                  <img
-                                    src={item.coverUrl}
-                                    alt={item.title}
-                                    className="h-full w-full object-cover"
-                                  />
-                                ) : (
-                                  <div className="flex h-full w-full items-center justify-center text-[var(--text-tertiary)]">
-                                    <Music2 className="h-3.5 w-3.5" />
-                                  </div>
-                                )}
-                                <span className="absolute inset-0 flex items-center justify-center bg-black/45 opacity-0 transition-opacity group-hover:opacity-100">
-                                  <Play className="h-3 w-3 fill-white text-white" />
-                                </span>
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <p className="truncate text-[12px] font-medium text-[var(--text-primary)]">
-                                  {item.title}
-                                </p>
-                                <p className="truncate text-[10.5px] text-[var(--text-tertiary)]">
-                                  {item.artistText}
-                                </p>
-                              </div>
-                              <div className="shrink-0 text-right">
-                                <p className="font-mono text-[11px] font-medium tabular-nums text-[var(--text-primary)]">
-                                  {item.playCount} 次
-                                </p>
-                                <p className="text-[9.5px] tabular-nums text-[var(--text-tertiary)]">
-                                  {formatListeningDuration(item.totalListenMs)}
-                                </p>
-                              </div>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Top 5 Most Listened Artists */}
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[11.5px] font-medium text-[var(--text-secondary)]">
-                        <span className="inline-flex items-center gap-1.5">
-                          <User className="h-3.5 w-3.5 text-[var(--accent-secondary)]" />
-                          <span>常听歌手 Top 5</span>
-                        </span>
-                        <span className="text-[10px] text-[var(--text-tertiary)]">
-                          点击进主页
-                        </span>
-                      </div>
-
-                      {stats.topArtists.length === 0 ? (
-                        <div className="rounded-2xl border border-dashed border-[var(--glass-border)] px-3 py-3 text-center text-[11.5px] text-[var(--text-tertiary)]">
-                          暂无常听歌手数据
-                        </div>
-                      ) : (
-                        <div className="flex flex-wrap gap-1.5">
-                          {stats.topArtists.map((art, idx) => (
-                            <button
-                              key={art.key}
-                              type="button"
-                              onClick={() => {
-                                openArtist({
-                                  id: art.id,
-                                  mid: art.mid,
-                                  name: art.name,
-                                  avatar: art.coverUrl,
-                                });
-                                onClose();
-                              }}
-                              className="btn-press inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] py-1 pl-1.5 pr-2.5 text-[11.5px] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)]"
-                            >
-                              <span className="flex h-5 w-5 items-center justify-center overflow-hidden rounded-full bg-[var(--accent-soft)] text-[10px] font-semibold text-[var(--accent)]">
-                                {art.coverUrl ? (
-                                  <img
-                                    src={art.coverUrl}
-                                    alt={art.name}
-                                    className="h-full w-full object-cover"
-                                  />
-                                ) : (
-                                  idx + 1
-                                )}
-                              </span>
-                              <span className="max-w-[96px] truncate font-medium text-[var(--text-primary)]">
-                                {art.name}
-                              </span>
-                              <span className="font-mono text-[10px] tabular-nums text-[var(--text-tertiary)]">
-                                {art.playCount}次
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </section>
-
-                  {/* RIGHT COLUMN: High-Resolution 1080×1440 Canvas Lyric Poster Studio */}
-                  <section className="flex flex-col gap-3 rounded-[22px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <ImageIcon className="h-4 w-4 text-[var(--accent)]" />
-                        <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                          高清歌词海报工坊
-                        </h3>
-                        <span className="rounded-md border border-[var(--glass-border)] bg-[var(--glass-bg)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-tertiary)]">
-                          1080×1440
-                        </span>
-                      </div>
-
-                      {/* 3 Poster Layout Style Switcher */}
-                      <div className="inline-flex items-center gap-1 rounded-xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-0.5">
-                        {POSTER_STYLES.map((st) => {
-                          const active = posterStyle === st.id;
-                          return (
-                            <button
-                              key={st.id}
-                              type="button"
-                              title={st.desc}
-                              onClick={() => setPosterStyle(st.id)}
-                              className={`btn-press rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                                active
-                                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            <p
+                              className={`hidden text-[11.5px] md:block ${
+                                studio.masterBypassed
+                                  ? `${SETTINGS_TONE.warn.fg} font-medium`
+                                  : 'text-[var(--text-tertiary)]'
                               }`}
                             >
-                              {st.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    {/* Split: Live HD Canvas Preview + Lyric Selector / Manual Quote Editor */}
-                    <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 sm:grid-cols-[206px_1fr]">
-                      {/* Left: Live 1080x1440 Canvas Preview + Copy/Export Actions */}
-                      <div className="flex flex-col items-center gap-2.5">
-                        <div className="relative w-full max-w-[210px] overflow-hidden rounded-2xl border border-[var(--glass-border-strong)] shadow-xl">
-                          <canvas
-                            ref={posterCanvasRef}
-                            width={POSTER_W}
-                            height={POSTER_H}
-                            aria-label="高清歌词海报实时预览"
-                            className="block aspect-[3/4] w-full object-cover"
-                          />
-                          {posterLoadingCover && (
-                            <div className="absolute inset-0 flex items-center justify-center bg-black/35 backdrop-blur-sm">
-                              <Disc3 className="h-6 w-6 animate-spin text-white/90" />
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Copy to Clipboard & Export PNG */}
-                        <div className="grid w-full max-w-[210px] grid-cols-2 gap-2">
-                          <button
-                            type="button"
-                            disabled={posterBusy !== null}
-                            onClick={() => void handleCopyPoster()}
-                            className="btn-press inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--accent-glow)] bg-[var(--accent-soft)] px-2.5 py-2 text-[11.5px] font-semibold text-[var(--text-primary)] hover:opacity-90 disabled:opacity-50"
-                          >
-                            {posterBusy === 'copy' ? (
-                              <Disc3 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Copy className="h-3.5 w-3.5 text-[var(--accent)]" />
-                            )}
-                            <span>复制海报</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            disabled={posterBusy !== null}
-                            onClick={() => void handleExportPoster()}
-                            className="btn-press inline-flex items-center justify-center gap-1.5 rounded-xl border border-[var(--glass-border-strong)] bg-[var(--glass-bg-active)] px-2.5 py-2 text-[11.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--glass-bg-hover)] disabled:opacity-50"
-                          >
-                            {posterBusy === 'export' ? (
-                              <Disc3 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Download className="h-3.5 w-3.5" />
-                            )}
-                            <span>导出 PNG</span>
-                          </button>
-                        </div>
-
-                        {posterToast && (
-                          <div
-                            role="status"
-                            className={`w-full max-w-[210px] rounded-xl px-2.5 py-1.5 text-center text-[10.5px] font-medium ${
-                              posterToast.kind === 'ok'
-                                ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-400/30'
-                                : 'bg-rose-500/15 text-rose-400 border border-rose-400/30'
-                            }`}
-                          >
-                            {posterToast.text}
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Right: Lyric Picker (1-4 lines) or Custom Quote Editor */}
-                      <div className="flex min-h-0 flex-col gap-2">
-                        {/* Current Song Info + Mode Toggle */}
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <p className="truncate text-[12px] font-semibold text-[var(--text-primary)]">
-                              {currentSong?.title || '未播放歌曲'}
-                            </p>
-                            <p className="truncate text-[10.5px] text-[var(--text-tertiary)]">
-                              {currentSong?.artistText || '可自由编辑金句制作海报'}
+                              {studio.masterBypassed
+                                ? '全局 A/B 原声旁路中 · 按 B 恢复调音'
+                                : tuningSubview === 'concert'
+                                  ? '点击或拖拽场馆分区，实时定位现场声场'
+                                  : tuningSubview === 'eq'
+                                    ? '拖拽曲线节点或推子雕刻频响 · 双击单段归零'
+                                    : '本地空间声场、响度均衡、切歌衔接与睡眠定时'}
                             </p>
                           </div>
 
-                          {selectableLyrics.length > 0 && (
-                            <div className="flex shrink-0 items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => setPosterManualMode((v) => !v)}
-                                className={`btn-press inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10.5px] font-medium ${
-                                  posterManualMode
-                                    ? 'border-[var(--accent-glow)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                                    : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                                }`}
-                              >
-                                {posterManualMode ? (
-                                  <>
-                                    <ListMusic className="h-3 w-3" />
-                                    <span>选歌词</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Edit3 className="h-3 w-3" />
-                                    <span>手写金句</span>
-                                  </>
-                                )}
-                              </button>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Sub-controls: count badge + translation toggle */}
-                        {!posterManualMode && selectableLyrics.length > 0 ? (
-                          <>
-                            <div className="flex items-center justify-between text-[10.5px] text-[var(--text-tertiary)]">
-                              <span>
-                                勾选 1–4 句精选歌词（已选{' '}
-                                <strong className="font-mono text-[var(--accent)]">
-                                  {selectedLyricIndices.length}/4
-                                </strong>
-                                ）
-                              </span>
-                              {currentLyrics?.hasTrans && (
-                                <button
-                                  type="button"
-                                  onClick={() => setPosterShowTrans((v) => !v)}
-                                  className={`btn-press rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                                    posterShowTrans
-                                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                                      : 'bg-[var(--glass-bg)] text-[var(--text-tertiary)]'
-                                  }`}
+                          {/* Subview Stage */}
+                          <div className="flex min-h-0 flex-1 flex-col">
+                            <AnimatePresence
+                              mode="wait"
+                              initial={false}
+                              custom={subviewDirection}
+                            >
+                              {/* ------------------------------------------- */}
+                              {/* SUBVIEW 1 · 演唱会现场（宽屏舒展选座主舞台）    */}
+                              {/* ------------------------------------------- */}
+                              {tuningSubview === 'concert' && (
+                                <motion.div
+                                  key="subview-concert"
+                                  custom={subviewDirection}
+                                  variants={tabMotionVariants}
+                                  initial="enter"
+                                  animate="center"
+                                  exit="exit"
+                                  className="flex flex-1 flex-col gap-3.5"
                                 >
-                                  {posterShowTrans ? '含译文' : '仅原文'}
-                                </button>
+                                  {/* Single-Row Sleek Control Ribbon (replaces 6 stacked giant cards!) */}
+                                  <div
+                                    className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-[18px] border border-[var(--glass-border)] bg-[var(--glass-bg)] px-3.5 py-2"
+                                    style={{ boxShadow: 'var(--glass-highlight)' }}
+                                  >
+                                    {/* Left: 3 Venues Segmented */}
+                                    <SettingsSegmented
+                                      options={concertVenueOptions}
+                                      value={studio.concertVenue}
+                                      onChange={(venueId) =>
+                                        audioStudio.setConcertVenue(venueId)
+                                      }
+                                      layoutId="scaiom-studio-concert-venue"
+                                      ariaLabel="选择演唱会场馆"
+                                      size="sm"
+                                    />
+
+                                    {/* Middle: 3 Acoustic Profiles Segmented */}
+                                    <SettingsSegmented
+                                      options={concertProfileOptions}
+                                      value={studio.concertProfile}
+                                      onChange={(profileId) =>
+                                        audioStudio.setConcertProfile(profileId)
+                                      }
+                                      layoutId="scaiom-studio-concert-profile"
+                                      ariaLabel="选择现场听感风格"
+                                      size="sm"
+                                    />
+
+                                    {/* Right: Reset Icon + Unified Master Switch */}
+                                    <div className="ml-auto flex items-center gap-2.5">
+                                      <button
+                                        type="button"
+                                        disabled={!concertCustomized}
+                                        onClick={() =>
+                                          audioStudio.resetConcertSettings()
+                                        }
+                                        title="恢复默认场馆黄金席位与声学参数"
+                                        aria-label="复位演唱会参数"
+                                        className="btn-press-icon flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-35"
+                                      >
+                                        <RotateCcw className="h-3.5 w-3.5" />
+                                      </button>
+
+                                      <div className="flex items-center gap-2">
+                                        <span
+                                          className={`text-[12px] font-medium ${
+                                            studio.concertModeEnabled
+                                              ? 'text-[var(--text-primary)]'
+                                              : 'text-[var(--text-tertiary)]'
+                                          }`}
+                                        >
+                                          {studio.concertModeEnabled
+                                            ? '现场开启'
+                                            : '现场关闭'}
+                                        </span>
+                                        <SettingsSwitch
+                                          checked={studio.concertModeEnabled}
+                                          onChange={(next) =>
+                                            audioStudio.setConcertModeEnabled(
+                                              next
+                                            )
+                                          }
+                                          label="切换演唱会现场模式"
+                                        />
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  {/* Golden Widescreen Stage: 68%+ Seat Map | 300px Acoustic Inspector */}
+                                  <div className="grid min-h-0 flex-1 grid-cols-1 items-stretch gap-4 lg:grid-cols-[minmax(0,1.58fr)_300px]">
+                                    {/* Left Main Stage: Spacious Container for ConcertVenueSeatMap */}
+                                    <div className="flex min-w-0 flex-col justify-center">
+                                      <ConcertVenueSeatMap
+                                        venue={studio.concertVenue}
+                                        seatX={studio.concertSeatX}
+                                        seatY={studio.concertSeatY}
+                                        enabled={studio.concertModeEnabled}
+                                        bypassed={studio.masterBypassed}
+                                        reducedMotion={prefersReducedMotion}
+                                        onSelectSeat={(x, y) => {
+                                          if (!studio.concertModeEnabled) {
+                                            audioStudio.setConcertModeEnabled(
+                                              true
+                                            );
+                                          }
+                                          audioStudio.setConcertSeatPosition(
+                                            x,
+                                            y
+                                          );
+                                        }}
+                                        onSelectVenue={(v) =>
+                                          audioStudio.setConcertVenue(v)
+                                        }
+                                      />
+                                    </div>
+
+                                    {/* Right Minimalist 300px Acoustic Inspector */}
+                                    <aside className="flex min-w-0 flex-col justify-between gap-3.5">
+                                      {/* Card 1: Current Seat & Acoustic Readout */}
+                                      <section
+                                        className="flex flex-col gap-3.5 rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-4"
+                                        style={{
+                                          boxShadow: 'var(--glass-highlight)',
+                                        }}
+                                      >
+                                        <div className="flex items-start justify-between gap-2">
+                                          <div className="min-w-0">
+                                            <h3 className="truncate text-[16px] font-semibold leading-snug tracking-tight text-[var(--text-primary)]">
+                                              {concertSeatTelemetry.sectionName}
+                                            </h3>
+                                            <p className="mt-0.5 text-[11px] text-[var(--text-tertiary)]">
+                                              {
+                                                CONCERT_ELEVATION_TIER_LABELS[
+                                                  concertSeatTelemetry.tier
+                                                ]
+                                              }{' '}
+                                              · {activeConcertVenueMeta.capacityLabel}
+                                            </p>
+                                          </div>
+
+                                          <button
+                                            type="button"
+                                            disabled={isConcertAtDefaultSeat}
+                                            onClick={() =>
+                                              audioStudio.resetConcertSeatPosition()
+                                            }
+                                            title="一键回到当前场馆推荐黄金席位"
+                                            className="btn-press inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-ink)] disabled:pointer-events-none disabled:opacity-40"
+                                          >
+                                            <Crosshair className="h-3 w-3" />
+                                            <span>黄金位</span>
+                                          </button>
+                                        </div>
+
+                                        {/* One-sentence active listening profile description */}
+                                        <p
+                                          className={`text-[11.5px] leading-relaxed ${
+                                            studio.masterBypassed &&
+                                            studio.concertModeEnabled
+                                              ? SETTINGS_TONE.warn.fg
+                                              : 'text-[var(--text-secondary)]'
+                                          }`}
+                                        >
+                                          {studio.masterBypassed &&
+                                          studio.concertModeEnabled
+                                            ? 'A/B 原声旁路中，切回后立即恢复所选听感声场。'
+                                            : activeConcertProfileMeta.desc}
+                                        </p>
+
+                                        <div className="h-px bg-[var(--glass-border)]" />
+
+                                        {/* Clean 3-Metric Row (no nested boxes!) */}
+                                        <div className="grid grid-cols-3 divide-x divide-[var(--glass-border)] text-center">
+                                          <div className="px-1">
+                                            <div className="text-[10.5px] text-[var(--text-tertiary)]">
+                                              距舞台
+                                            </div>
+                                            <div className="mt-1 font-mono text-[15px] font-semibold leading-none tabular-nums text-[var(--text-primary)]">
+                                              {
+                                                concertSeatTelemetry.stageDistanceMeters
+                                              }
+                                              <span className="ml-0.5 text-[10.5px] font-normal text-[var(--text-tertiary)]">
+                                                m
+                                              </span>
+                                            </div>
+                                          </div>
+
+                                          <div
+                                            className="px-1"
+                                            title={`直达声程 ${concertDirectFlightMs}ms · 混响预延迟 ${concertTotalPreDelayMs}ms`}
+                                          >
+                                            <div className="text-[10.5px] text-[var(--text-tertiary)]">
+                                              声程
+                                            </div>
+                                            <div className="mt-1 font-mono text-[15px] font-semibold leading-none tabular-nums text-[var(--text-primary)]">
+                                              {concertTotalPreDelayMs}
+                                              <span className="ml-0.5 text-[10.5px] font-normal text-[var(--text-tertiary)]">
+                                                ms
+                                              </span>
+                                            </div>
+                                          </div>
+
+                                          <div
+                                            className="px-1"
+                                            title={`${concertSeatTelemetry.compassLabel} · 双耳声像 ${concertBinauralText}`}
+                                          >
+                                            <div className="text-[10.5px] text-[var(--text-tertiary)]">
+                                              舞台方位
+                                            </div>
+                                            <div className="mt-1 font-mono text-[15px] font-semibold leading-none tabular-nums text-[var(--text-primary)]">
+                                              {concertCompassSignedText}
+                                            </div>
+                                          </div>
+                                        </div>
+
+                                        {/* Ultra-minimal Binaural Pan Balance Fine Rail */}
+                                        <div className="space-y-1.5 pt-0.5">
+                                          <div className="flex items-center justify-between text-[10px] text-[var(--text-tertiary)]">
+                                            <span>左耳</span>
+                                            <span className="font-mono font-medium tabular-nums text-[var(--text-secondary)]">
+                                              {concertBinauralText}
+                                            </span>
+                                            <span>右耳</span>
+                                          </div>
+                                          <div className="relative h-1 w-full rounded-full bg-[var(--progress-track)]">
+                                            <span
+                                              aria-hidden="true"
+                                              className="absolute left-1/2 top-0 h-full w-px -translate-x-1/2 bg-[var(--glass-border-strong)]"
+                                            />
+                                            <span
+                                              aria-hidden="true"
+                                              className="absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white/85 bg-[var(--accent)] shadow-[0_0_8px_var(--accent-glow)] transition-[left] duration-150 ease-lyric"
+                                              style={{
+                                                left: `${concertBinauralCursorPct}%`,
+                                              }}
+                                            />
+                                          </div>
+                                        </div>
+                                      </section>
+
+                                      {/* Card 2: Strictly 3 Core Silky Faders */}
+                                      <section
+                                        className={`flex flex-1 flex-col justify-between gap-3.5 rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-4 transition-opacity duration-150 ${
+                                          studio.concertModeEnabled
+                                            ? 'opacity-100'
+                                            : 'opacity-70'
+                                        }`}
+                                        style={{
+                                          boxShadow: 'var(--glass-highlight)',
+                                        }}
+                                      >
+                                        <div className="flex items-center justify-between">
+                                          <h4 className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                                            声场精调
+                                          </h4>
+                                          <span className="text-[10.5px] text-[var(--text-tertiary)]">
+                                            点击数值复位
+                                          </span>
+                                        </div>
+
+                                        <div className="flex flex-1 flex-col justify-center gap-3.5">
+                                          {/* 1. 场馆临场 */}
+                                          <div className="space-y-1">
+                                            <div className="flex items-center justify-between">
+                                              <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                                                场馆临场
+                                              </span>
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  audioStudio.setConcertPresence(
+                                                    CONCERT_MODE_DEFAULTS.presence
+                                                  )
+                                                }
+                                                title="点击复位至推荐 62%"
+                                                className="font-mono text-[11.5px] font-medium tabular-nums text-[var(--text-primary)] hover:text-[var(--accent)]"
+                                              >
+                                                {Math.round(
+                                                  studio.concertPresence * 100
+                                                )}
+                                                %
+                                              </button>
+                                            </div>
+                                            <GlassFader
+                                              value={studio.concertPresence}
+                                              min={0}
+                                              max={1}
+                                              step={0.01}
+                                              detentValue={
+                                                CONCERT_MODE_DEFAULTS.presence
+                                              }
+                                              detentRadius={0.025}
+                                              ariaLabel="演唱会场馆临场"
+                                              onChange={(v) => {
+                                                if (!studio.concertModeEnabled) {
+                                                  audioStudio.setConcertModeEnabled(
+                                                    true
+                                                  );
+                                                }
+                                                audioStudio.setConcertPresence(v);
+                                              }}
+                                            />
+                                          </div>
+
+                                          {/* 2. 低音冲击 */}
+                                          <div className="space-y-1">
+                                            <div className="flex items-center justify-between">
+                                              <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                                                低音冲击
+                                              </span>
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  audioStudio.setConcertBassPunch(
+                                                    CONCERT_MODE_DEFAULTS.bassPunch
+                                                  )
+                                                }
+                                                title="点击复位至推荐 58%"
+                                                className="font-mono text-[11.5px] font-medium tabular-nums text-[var(--text-primary)] hover:text-[var(--accent)]"
+                                              >
+                                                {Math.round(
+                                                  studio.concertBassPunch * 100
+                                                )}
+                                                %
+                                              </button>
+                                            </div>
+                                            <GlassFader
+                                              value={studio.concertBassPunch}
+                                              min={0}
+                                              max={1}
+                                              step={0.01}
+                                              detentValue={
+                                                CONCERT_MODE_DEFAULTS.bassPunch
+                                              }
+                                              detentRadius={0.025}
+                                              ariaLabel="演唱会低音冲击"
+                                              onChange={(v) => {
+                                                if (!studio.concertModeEnabled) {
+                                                  audioStudio.setConcertModeEnabled(
+                                                    true
+                                                  );
+                                                }
+                                                audioStudio.setConcertBassPunch(
+                                                  v
+                                                );
+                                              }}
+                                            />
+                                          </div>
+
+                                          {/* 3. 现场声浪 */}
+                                          <div className="space-y-1">
+                                            <div className="flex items-center justify-between">
+                                              <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                                                现场声浪
+                                              </span>
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  audioStudio.setConcertCrowdLevel(
+                                                    studio.concertCrowdLevel >
+                                                      0.001
+                                                      ? 0
+                                                      : CONCERT_MODE_DEFAULTS.crowdLevel
+                                                  )
+                                                }
+                                                title={
+                                                  studio.concertCrowdLevel >
+                                                  0.001
+                                                    ? '点击立即关闭观众声浪'
+                                                    : '点击恢复推荐 20% 现场声浪'
+                                                }
+                                                className={`font-mono text-[11.5px] font-medium tabular-nums hover:text-[var(--accent)] ${
+                                                  studio.concertCrowdLevel <=
+                                                  0.001
+                                                    ? 'text-[var(--text-tertiary)]'
+                                                    : 'text-[var(--text-primary)]'
+                                                }`}
+                                              >
+                                                {studio.concertCrowdLevel <=
+                                                0.001
+                                                  ? '关闭'
+                                                  : `${Math.round(studio.concertCrowdLevel * 100)}%`}
+                                              </button>
+                                            </div>
+                                            <GlassFader
+                                              value={studio.concertCrowdLevel}
+                                              min={0}
+                                              max={1}
+                                              step={0.01}
+                                              detentValue={
+                                                CONCERT_MODE_DEFAULTS.crowdLevel
+                                              }
+                                              detentRadius={0.025}
+                                              accentColor="var(--accent-secondary)"
+                                              ariaLabel="随音乐起伏的现场声浪"
+                                              onChange={(v) => {
+                                                if (
+                                                  v > 0.001 &&
+                                                  !studio.concertModeEnabled
+                                                ) {
+                                                  audioStudio.setConcertModeEnabled(
+                                                    true
+                                                  );
+                                                }
+                                                audioStudio.setConcertCrowdLevel(
+                                                  v
+                                                );
+                                              }}
+                                            />
+                                          </div>
+                                        </div>
+                                      </section>
+                                    </aside>
+                                  </div>
+                                </motion.div>
+                              )}
+
+                              {/* ------------------------------------------- */}
+                              {/* SUBVIEW 2 · 10 段均衡器（纯净专业频响工作台）   */}
+                              {/* ------------------------------------------- */}
+                              {tuningSubview === 'eq' && (
+                                <motion.section
+                                  key="subview-eq"
+                                  custom={subviewDirection}
+                                  variants={tabMotionVariants}
+                                  initial="enter"
+                                  animate="center"
+                                  exit="exit"
+                                  className="flex flex-1 flex-col justify-between gap-4 rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-5"
+                                  style={{ boxShadow: 'var(--glass-highlight)' }}
+                                >
+                                  {/* Top Row: Title + Preset Pill + Tools + Master Switch */}
+                                  <div className="flex flex-wrap items-center justify-between gap-3">
+                                    <div className="flex min-w-0 items-center gap-2.5">
+                                      <h3 className="whitespace-nowrap text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+                                        10 段真实频响均衡器
+                                      </h3>
+                                      <span
+                                        className={`whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                                          studio.eqEnabled
+                                            ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                            : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-tertiary)]'
+                                        }`}
+                                      >
+                                        {studio.eqEnabled
+                                          ? activeEqPresetLabel
+                                          : '已关闭'}
+                                      </span>
+                                      {studio.masterBypassed &&
+                                        studio.eqEnabled && (
+                                          <span
+                                            className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${SETTINGS_TONE.warn.badge}`}
+                                          >
+                                            旁路直通中
+                                          </span>
+                                        )}
+                                    </div>
+
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      {savingEqPreset ? (
+                                        <div
+                                          className="inline-flex h-8 items-center gap-1 rounded-full border border-[var(--accent-border)] bg-[var(--glass-bg-inset)] pl-3 pr-1"
+                                          style={{
+                                            boxShadow: CONTROL_WELL_SHADOW,
+                                          }}
+                                        >
+                                          <input
+                                            type="text"
+                                            value={customEqName}
+                                            onChange={(e) =>
+                                              setCustomEqName(e.target.value)
+                                            }
+                                            onKeyDown={(e) => {
+                                              if (e.key === 'Enter') {
+                                                handleSaveCustomEqPreset();
+                                              } else if (e.key === 'Escape') {
+                                                setSavingEqPreset(false);
+                                              }
+                                            }}
+                                            placeholder="输入预设名..."
+                                            maxLength={24}
+                                            autoFocus
+                                            className="w-28 bg-transparent text-[11.5px] text-[var(--text-primary)] outline-none"
+                                          />
+                                          <button
+                                            type="button"
+                                            onClick={handleSaveCustomEqPreset}
+                                            className="btn-press flex h-6 items-center rounded-full bg-[var(--accent-soft)] px-2.5 text-[11px] font-medium text-[var(--accent-ink)]"
+                                          >
+                                            保存
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setSavingEqPreset(false)
+                                            }
+                                            aria-label="取消保存预设"
+                                            className="btn-press flex h-6 w-6 items-center justify-center rounded-full text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                                          >
+                                            <X className="h-3 w-3" />
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEqToolMode('none');
+                                            setSavingEqPreset(true);
+                                          }}
+                                          className="btn-press inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-3 text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
+                                        >
+                                          <BookmarkPlus className="h-3.5 w-3.5" />
+                                          <span>存为预设</span>
+                                        </button>
+                                      )}
+
+                                      <button
+                                        type="button"
+                                        aria-expanded={eqToolMode === 'import'}
+                                        title="导入 Scaiom JSON、GitHub AutoEq GraphicEQ 或 EqualizerAPO ParametricEQ 预设"
+                                        onClick={() => {
+                                          setSavingEqPreset(false);
+                                          setEqToolMode((prev) =>
+                                            prev === 'import' ? 'none' : 'import'
+                                          );
+                                        }}
+                                        className={`btn-press inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 text-[11.5px] font-medium transition-colors ${
+                                          eqToolMode === 'import'
+                                            ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                            : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
+                                        }`}
+                                      >
+                                        <Upload className="h-3.5 w-3.5" />
+                                        <span>导入</span>
+                                      </button>
+
+                                      <button
+                                        type="button"
+                                        aria-expanded={eqToolMode === 'export'}
+                                        title="导出为 Scaiom JSON 或 EqualizerAPO / AutoEq 标准文本"
+                                        onClick={() => {
+                                          setSavingEqPreset(false);
+                                          setEqToolMode((prev) =>
+                                            prev === 'export' ? 'none' : 'export'
+                                          );
+                                        }}
+                                        className={`btn-press inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 text-[11.5px] font-medium transition-colors ${
+                                          eqToolMode === 'export'
+                                            ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                            : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
+                                        }`}
+                                      >
+                                        <Download className="h-3.5 w-3.5" />
+                                        <span>导出</span>
+                                      </button>
+
+                                      <button
+                                        type="button"
+                                        onClick={() => audioStudio.resetEq()}
+                                        className="btn-press inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-3 text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
+                                      >
+                                        <RotateCcw className="h-3.5 w-3.5" />
+                                        <span>归零</span>
+                                      </button>
+
+                                      <span
+                                        aria-hidden="true"
+                                        className="mx-0.5 h-4 w-px bg-[var(--glass-border)]"
+                                      />
+
+                                      <SettingsSwitch
+                                        checked={studio.eqEnabled}
+                                        onChange={(next) =>
+                                          audioStudio.setEqEnabled(next)
+                                        }
+                                        label="切换 10 段均衡器"
+                                      />
+                                    </div>
+                                  </div>
+
+                                  <input
+                                    ref={eqFileInputRef}
+                                    type="file"
+                                    accept=".json,.txt,.cfg,application/json,text/plain"
+                                    onChange={handleEqFileInputChange}
+                                    className="hidden"
+                                  />
+
+                                  {/* Compact Inline EQ Import Drawer */}
+                                  {eqToolMode === 'import' && (
+                                    <div
+                                      className="flex flex-col gap-2.5 rounded-[14px] border border-[var(--glass-border-strong)] bg-[var(--glass-bg-inset)] p-3"
+                                      style={{ boxShadow: CONTROL_WELL_SHADOW }}
+                                    >
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              eqFileInputRef.current?.click()
+                                            }
+                                            className="btn-press inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 text-[11.5px] font-medium text-[var(--accent-ink)]"
+                                          >
+                                            <Upload className="h-3 w-3" />
+                                            <span>
+                                              选择文件 (.json / .txt / .cfg)
+                                            </span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={handleEqImportClipboard}
+                                            className="btn-press inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] px-3 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
+                                          >
+                                            <ClipboardPaste className="h-3 w-3" />
+                                            <span>剪贴板一键导入</span>
+                                          </button>
+                                        </div>
+                                        <div className="flex items-center gap-2">
+                                          <span className="hidden text-[10.5px] text-[var(--text-tertiary)] sm:inline">
+                                            支持 JSON · AutoEq GraphicEQ ·
+                                            EqualizerAPO ParametricEQ
+                                          </span>
+                                          <button
+                                            type="button"
+                                            aria-label="关闭导入面板"
+                                            onClick={() =>
+                                              setEqToolMode('none')
+                                            }
+                                            className="btn-press-icon flex h-6 w-6 items-center justify-center rounded-full text-[var(--text-tertiary)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
+                                          >
+                                            <X className="h-3.5 w-3.5" />
+                                          </button>
+                                        </div>
+                                      </div>
+                                      <div className="flex items-end gap-2">
+                                        <textarea
+                                          rows={2}
+                                          value={eqImportText}
+                                          onChange={(e) =>
+                                            setEqImportText(e.target.value)
+                                          }
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Escape') {
+                                              e.stopPropagation();
+                                              setEqToolMode('none');
+                                            } else if (
+                                              e.key === 'Enter' &&
+                                              (e.ctrlKey || e.metaKey)
+                                            ) {
+                                              e.preventDefault();
+                                              runEqTextImport(eqImportText);
+                                            }
+                                          }}
+                                          placeholder="粘贴 Scaiom JSON、GitHub AutoEq GraphicEQ 或 Oratory1990 ParametricEQ.txt（Ctrl+Enter 导入）..."
+                                          className="min-h-[48px] flex-1 resize-none rounded-[12px] border border-[var(--glass-border)] bg-[var(--glass-bg)] px-3 py-2 font-mono text-[11px] leading-relaxed text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent-border)] focus:outline-none"
+                                        />
+                                        <button
+                                          type="button"
+                                          disabled={!eqImportText.trim()}
+                                          onClick={() =>
+                                            runEqTextImport(eqImportText)
+                                          }
+                                          className="btn-press inline-flex h-8 shrink-0 items-center gap-1 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3.5 text-[11.5px] font-medium text-[var(--accent-ink)] disabled:cursor-not-allowed disabled:opacity-45"
+                                        >
+                                          <Check className="h-3.5 w-3.5" />
+                                          <span>解析导入</span>
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {/* Compact Inline EQ Export Bar */}
+                                  {eqToolMode === 'export' && (
+                                    <div
+                                      className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-[var(--glass-border-strong)] bg-[var(--glass-bg-inset)] px-3 py-2.5"
+                                      style={{ boxShadow: CONTROL_WELL_SHADOW }}
+                                    >
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleEqExportDownload(
+                                              'current',
+                                              'json'
+                                            )
+                                          }
+                                          className="btn-press inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 text-[11.5px] font-medium text-[var(--accent-ink)]"
+                                        >
+                                          <Download className="h-3 w-3" />
+                                          <span>导出当前 .json</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleEqExportDownload(
+                                              'current',
+                                              'apo'
+                                            )
+                                          }
+                                          className="btn-press inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] px-3 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
+                                        >
+                                          <FileText className="h-3 w-3" />
+                                          <span>导出 AutoEq / APO (.txt)</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleEqCopyExport('apo')
+                                          }
+                                          className="btn-press inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] px-3 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
+                                        >
+                                          <Copy className="h-3 w-3" />
+                                          <span>复制 APO 文本</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleEqCopyExport('json')
+                                          }
+                                          className="btn-press inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] px-3 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
+                                        >
+                                          <Copy className="h-3 w-3" />
+                                          <span>复制 JSON</span>
+                                        </button>
+                                        {studio.customEqPresets.length > 0 && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleEqExportDownload(
+                                                'custom',
+                                                'json'
+                                              )
+                                            }
+                                            className="btn-press inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] px-3 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
+                                          >
+                                            <Download className="h-3 w-3" />
+                                            <span>
+                                              备份全部自定义 (
+                                              {studio.customEqPresets.length})
+                                            </span>
+                                          </button>
+                                        )}
+                                      </div>
+                                      <button
+                                        type="button"
+                                        aria-label="关闭导出栏"
+                                        onClick={() => setEqToolMode('none')}
+                                        className="btn-press-icon flex h-6 w-6 items-center justify-center rounded-full text-[var(--text-tertiary)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]"
+                                      >
+                                        <X className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  )}
+
+                                  {/* Inline EQ Feedback Micro-Toast */}
+                                  {eqFeedback && (
+                                    <div
+                                      role="status"
+                                      className={`flex items-center justify-between gap-2 rounded-[12px] border px-3 py-1.5 text-[11.5px] font-medium ${
+                                        eqFeedback.kind === 'ok'
+                                          ? SETTINGS_TONE.ok.badge
+                                          : SETTINGS_TONE.err.badge
+                                      }`}
+                                    >
+                                      <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                                        {eqFeedback.kind === 'ok' && (
+                                          <Check className="h-3.5 w-3.5 shrink-0" />
+                                        )}
+                                        <span className="truncate">
+                                          {eqFeedback.text}
+                                        </span>
+                                      </span>
+                                      <button
+                                        type="button"
+                                        aria-label="关闭提示"
+                                        onClick={() => setEqFeedback(null)}
+                                        className="shrink-0 opacity-75 hover:opacity-100"
+                                      >
+                                        <X className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  )}
+
+                                  {/* Horizontal Smooth Scroll Preset Rail */}
+                                  <div
+                                    ref={eqPresetRailRef}
+                                    onScroll={syncEqPresetRailFade}
+                                    style={buildHorizontalScrollMask(
+                                      eqPresetRailFade.left,
+                                      eqPresetRailFade.right
+                                    )}
+                                    className="flex h-8 shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto overflow-y-hidden whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                                  >
+                                    {EQ_PRESETS.map((preset) => {
+                                      const isSelected =
+                                        studio.eqPresetId === preset.id;
+                                      return (
+                                        <button
+                                          key={preset.id}
+                                          type="button"
+                                          data-eq-preset-active={
+                                            isSelected ? 'true' : undefined
+                                          }
+                                          title={
+                                            preset.reference
+                                              ? `${preset.name}：${preset.desc}（参考：${preset.reference}）`
+                                              : `${preset.name}：${preset.desc}`
+                                          }
+                                          onClick={() =>
+                                            audioStudio.applyEqPreset(preset.id)
+                                          }
+                                          className={`btn-press shrink-0 rounded-full border px-3 py-1 text-[11.5px] font-medium ${
+                                            isSelected
+                                              ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                                              : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
+                                          }`}
+                                        >
+                                          {preset.name}
+                                        </button>
+                                      );
+                                    })}
+
+                                    {(studio.customEqPresets.length > 0 ||
+                                      studio.eqPresetId === 'custom') && (
+                                      <span
+                                        aria-hidden="true"
+                                        className="mx-0.5 h-4 w-px shrink-0 bg-[var(--glass-border-strong)]"
+                                      />
+                                    )}
+
+                                    {studio.customEqPresets.map((cp) => {
+                                      const isSelected =
+                                        studio.eqPresetId === `custom:${cp.id}`;
+                                      return (
+                                        <div
+                                          key={cp.id}
+                                          data-eq-preset-active={
+                                            isSelected ? 'true' : undefined
+                                          }
+                                          className={`inline-flex shrink-0 items-center rounded-full border transition-colors ${
+                                            isSelected
+                                              ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                                              : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)]'
+                                          }`}
+                                        >
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              audioStudio.applyCustomEqPreset(
+                                                cp.id
+                                              )
+                                            }
+                                            className="btn-press px-3 py-1 text-[11.5px] font-medium hover:text-[var(--text-primary)]"
+                                          >
+                                            {cp.name}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            aria-label={`删除预设 ${cp.name}`}
+                                            onClick={() =>
+                                              audioStudio.deleteCustomEqPreset(
+                                                cp.id
+                                              )
+                                            }
+                                            className="pr-2.5 text-[var(--text-tertiary)] hover:text-[var(--tone-err-fg)]"
+                                          >
+                                            <Trash2 className="h-3 w-3" />
+                                          </button>
+                                        </div>
+                                      );
+                                    })}
+
+                                    {studio.eqPresetId === 'custom' && (
+                                      <span
+                                        data-eq-preset-active="true"
+                                        className="shrink-0 rounded-full border border-dashed border-[var(--accent-border)] px-3 py-1 text-[11px] font-medium text-[var(--accent-ink)]"
+                                      >
+                                        未保存曲线
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {/* Spacious Real-Time Frequency Response Canvas */}
+                                  <RealTimeSpectrumCanvas
+                                    eqEnabled={studio.eqEnabled}
+                                    eqGains={studio.eqGains}
+                                    eqPreampDb={studio.eqPreampDb}
+                                    masterBypassed={studio.masterBypassed}
+                                    isPlaying={isPlaying}
+                                    themeMode={themeMode}
+                                    accentPalette={accentPalette}
+                                    onBandGainChange={(idx, db) =>
+                                      audioStudio.setEqBandGain(idx, db)
+                                    }
+                                  />
+
+                                  {/* Spacious 10-Band Vertical Fader Array */}
+                                  <div className="grid grid-cols-10 gap-2 pt-1">
+                                    {EQ_LABELS.map((freqLabel, idx) => (
+                                      <EqVerticalSlider
+                                        key={freqLabel}
+                                        label={freqLabel}
+                                        gain={studio.eqGains[idx] ?? 0}
+                                        enabled={studio.eqEnabled}
+                                        onChange={(db) =>
+                                          audioStudio.setEqBandGain(idx, db)
+                                        }
+                                      />
+                                    ))}
+                                  </div>
+                                </motion.section>
+                              )}
+
+                              {/* ------------------------------------------- */}
+                              {/* SUBVIEW 3 · 空间与播控（2×2 严整对称 Bento）    */}
+                              {/* ------------------------------------------- */}
+                              {tuningSubview === 'space' && (
+                                <motion.div
+                                  key="subview-space"
+                                  custom={subviewDirection}
+                                  variants={tabMotionVariants}
+                                  initial="enter"
+                                  animate="center"
+                                  exit="exit"
+                                  className="grid flex-1 grid-cols-1 gap-4 md:grid-cols-2 md:auto-rows-fr"
+                                >
+                                  {/* Bento 1 · 本地空间声场 */}
+                                  <section
+                                    className="flex flex-col justify-between gap-4 rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-5"
+                                    style={{
+                                      boxShadow: 'var(--glass-highlight)',
+                                    }}
+                                  >
+                                    <div className="space-y-3.5">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2">
+                                          <Headphones className="h-4 w-4 text-[var(--accent-secondary)]" />
+                                          <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                                            本地空间声场
+                                          </h3>
+                                          {studio.masterBypassed &&
+                                            hasSpatialColorActive && (
+                                              <span
+                                                className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${SETTINGS_TONE.warn.badge}`}
+                                              >
+                                                旁路
+                                              </span>
+                                            )}
+                                        </div>
+
+                                        <div className="flex items-center gap-2">
+                                          <span className="text-[11.5px] text-[var(--text-secondary)]">
+                                            耳机自然串音
+                                          </span>
+                                          <SettingsSwitch
+                                            checked={studio.crossfeedEnabled}
+                                            onChange={(next) =>
+                                              audioStudio.setCrossfeedEnabled(
+                                                next
+                                              )
+                                            }
+                                            label="切换耳机自然串音"
+                                          />
+                                        </div>
+                                      </div>
+
+                                      {/* Gentle Concert Takeover Notice with 1-click smooth handoff */}
+                                      {studio.concertModeEnabled &&
+                                        !studio.masterBypassed && (
+                                          <div className="flex items-center justify-between gap-2 rounded-[12px] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-[11.5px]">
+                                            <span className="text-[var(--text-primary)]">
+                                              演唱会声场运行中，点击任意房间可平滑切回本地空间
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                audioStudio.setConcertModeEnabled(
+                                                  false
+                                                )
+                                              }
+                                              className="btn-press shrink-0 rounded-full border border-[var(--accent-border)] bg-[var(--glass-bg-active)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)]"
+                                            >
+                                              切回本地
+                                            </button>
+                                          </div>
+                                        )}
+
+                                      <SettingsSegmented
+                                        options={spatialRoomOptions}
+                                        value={studio.spatialRoom}
+                                        onChange={handleSelectSpatialRoom}
+                                        layoutId="scaiom-studio-spatial-room"
+                                        ariaLabel="选择本地空间房间预设"
+                                        columns={4}
+                                        fullWidth
+                                        size="sm"
+                                      />
+
+                                      <div
+                                        className={`space-y-3 pt-0.5 transition-opacity duration-150 ${
+                                          studio.concertModeEnabled &&
+                                          !studio.masterBypassed
+                                            ? 'opacity-60'
+                                            : 'opacity-100'
+                                        }`}
+                                      >
+                                        <div className="space-y-1">
+                                          <div className="flex items-center justify-between">
+                                            <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                                              声场展宽
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                if (studio.concertModeEnabled) {
+                                                  audioStudio.setConcertModeEnabled(
+                                                    false
+                                                  );
+                                                }
+                                                audioStudio.setStereoWidth(1);
+                                              }}
+                                              title="点击恢复 100% 原声立体声"
+                                              className="font-mono text-[11.5px] font-medium tabular-nums text-[var(--text-primary)] hover:text-[var(--accent)]"
+                                            >
+                                              {Math.round(
+                                                studio.stereoWidth * 100
+                                              )}
+                                              %
+                                            </button>
+                                          </div>
+                                          <GlassFader
+                                            value={studio.stereoWidth}
+                                            min={0}
+                                            max={2}
+                                            step={0.05}
+                                            detentValue={1}
+                                            detentRadius={0.045}
+                                            ariaLabel="Mid/Side 立体声展宽"
+                                            onChange={(v) => {
+                                              if (studio.concertModeEnabled) {
+                                                audioStudio.setConcertModeEnabled(
+                                                  false
+                                                );
+                                              }
+                                              audioStudio.setStereoWidth(v);
+                                            }}
+                                          />
+                                        </div>
+
+                                        <div className="space-y-1">
+                                          <div className="flex items-center justify-between">
+                                            <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                                              空间混响
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                if (studio.concertModeEnabled) {
+                                                  audioStudio.setConcertModeEnabled(
+                                                    false
+                                                  );
+                                                }
+                                                if (
+                                                  studio.spatialRoom === 'off'
+                                                ) {
+                                                  audioStudio.setSpatialRoom(
+                                                    'hall'
+                                                  );
+                                                }
+                                                audioStudio.setSpatialWet(0.34);
+                                              }}
+                                              title={
+                                                studio.spatialRoom === 'off'
+                                                  ? '点击开启音乐厅并设为推荐 45% 混响'
+                                                  : '点击复位至推荐 45% 空间混响'
+                                              }
+                                              className={`font-mono text-[11.5px] font-medium tabular-nums hover:text-[var(--accent)] ${
+                                                studio.spatialRoom === 'off'
+                                                  ? 'text-[var(--text-tertiary)]'
+                                                  : 'text-[var(--text-primary)]'
+                                              }`}
+                                            >
+                                              {studio.spatialRoom === 'off'
+                                                ? '关闭'
+                                                : `${Math.round((studio.spatialWet / 0.75) * 100)}%`}
+                                            </button>
+                                          </div>
+                                          <GlassFader
+                                            value={
+                                              studio.spatialRoom === 'off'
+                                                ? 0
+                                                : studio.spatialWet
+                                            }
+                                            min={0}
+                                            max={0.75}
+                                            step={0.015}
+                                            accentColor="var(--accent-secondary)"
+                                            ariaLabel="空间混响湿声比"
+                                            onChange={(v) => {
+                                              if (studio.concertModeEnabled) {
+                                                audioStudio.setConcertModeEnabled(
+                                                  false
+                                                );
+                                              }
+                                              if (studio.spatialRoom === 'off') {
+                                                if (v > 0.01) {
+                                                  audioStudio.setSpatialRoom(
+                                                    'hall'
+                                                  );
+                                                  audioStudio.setSpatialWet(v);
+                                                }
+                                                return;
+                                              }
+                                              audioStudio.setSpatialWet(v);
+                                            }}
+                                          />
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    <div className="flex items-center justify-between border-t border-[var(--glass-border)] pt-3 text-[11px] text-[var(--text-tertiary)]">
+                                      <span className="truncate">
+                                        {SPATIAL_ROOM_PRESETS.find(
+                                          (r) => r.id === studio.spatialRoom
+                                        )?.desc ?? '关闭空间混响'}
+                                      </span>
+                                      <span className="shrink-0 font-mono text-[10.5px]">
+                                        145Hz 居中锚定
+                                      </span>
+                                    </div>
+                                  </section>
+
+                                  {/* Bento 2 · 响度归一化 */}
+                                  <section
+                                    className="flex flex-col justify-between gap-4 rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-5"
+                                    style={{
+                                      boxShadow: 'var(--glass-highlight)',
+                                    }}
+                                  >
+                                    <div className="space-y-4">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2">
+                                          <Activity className="h-4 w-4 text-[var(--accent)]" />
+                                          <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                                            响度归一化
+                                          </h3>
+                                        </div>
+                                        <span
+                                          className={`rounded-full border px-2.5 py-0.5 text-[10.5px] font-medium ${
+                                            studio.masterBypassed &&
+                                            studio.loudnessMode !== 'off'
+                                              ? SETTINGS_TONE.warn.badge
+                                              : studio.loudnessMode !== 'off'
+                                                ? SETTINGS_TONE.ok.badge
+                                                : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-tertiary)]'
+                                          }`}
+                                        >
+                                          {studio.masterBypassed &&
+                                          studio.loudnessMode !== 'off'
+                                            ? '旁路直通'
+                                            : studio.loudnessMode === 'off'
+                                              ? '原动态直出'
+                                              : '实时平衡中'}
+                                        </span>
+                                      </div>
+
+                                      <SettingsSegmented
+                                        options={loudnessOptions}
+                                        value={studio.loudnessMode}
+                                        onChange={(modeId) =>
+                                          audioStudio.setLoudnessMode(modeId)
+                                        }
+                                        layoutId="scaiom-studio-loudness-mode"
+                                        ariaLabel="选择响度归一化模式"
+                                        columns={3}
+                                        fullWidth
+                                        size="sm"
+                                      />
+
+                                      {/* Recessed Real-Time Telemetry Well */}
+                                      <div
+                                        className="grid grid-cols-2 divide-x divide-[var(--glass-border)] rounded-[14px] border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-4 py-3.5"
+                                        style={{
+                                          boxShadow: CONTROL_WELL_SHADOW,
+                                        }}
+                                      >
+                                        <div className="pr-3">
+                                          <div className="text-[11px] text-[var(--text-tertiary)]">
+                                            实时监测响度
+                                          </div>
+                                          <div className="mt-1.5 font-mono text-[20px] font-semibold leading-none tabular-nums text-[var(--text-primary)]">
+                                            {studio.masterBypassed ||
+                                            studio.loudnessMode === 'off'
+                                              ? '—'
+                                              : loudnessReadout.lufsDb}
+                                            {!(
+                                              studio.masterBypassed ||
+                                              studio.loudnessMode === 'off'
+                                            ) && (
+                                              <span className="ml-1 text-[11px] font-normal text-[var(--text-tertiary)]">
+                                                dBFS
+                                              </span>
+                                            )}
+                                          </div>
+                                        </div>
+
+                                        <div className="pl-4">
+                                          <div className="text-[11px] text-[var(--text-tertiary)]">
+                                            自动增益补偿
+                                          </div>
+                                          <div className="mt-1.5 font-mono text-[20px] font-semibold leading-none tabular-nums text-[var(--text-primary)]">
+                                            {studio.masterBypassed ||
+                                            studio.loudnessMode === 'off'
+                                              ? '0.0'
+                                              : formatDb(loudnessReadout.gainDb)}
+                                            <span className="ml-1 text-[11px] font-normal text-[var(--text-tertiary)]">
+                                              dB
+                                            </span>
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    <p className="border-t border-[var(--glass-border)] pt-3 text-[11.5px] leading-relaxed text-[var(--text-tertiary)]">
+                                      {LOUDNESS_MODES.find(
+                                        (m) => m.id === studio.loudnessMode
+                                      )?.desc ?? '保留原始动态范围'}
+                                    </p>
+                                  </section>
+
+                                  {/* Bento 3 · 切歌衔接与倍速 */}
+                                  <section
+                                    className="flex flex-col justify-between gap-4 rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-5"
+                                    style={{
+                                      boxShadow: 'var(--glass-highlight)',
+                                    }}
+                                  >
+                                    {/* Crossfade */}
+                                    <div className="space-y-2.5">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2">
+                                          <Gauge className="h-4 w-4 text-[var(--accent-secondary)]" />
+                                          <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                                            切歌衔接与倍速
+                                          </h3>
+                                        </div>
+                                        <span className="font-mono text-[11.5px] font-medium tabular-nums text-[var(--text-primary)]">
+                                          {crossfadeSec === 0
+                                            ? '0s 无缝切歌'
+                                            : `交叉淡化 ${crossfadeSec}s`}
+                                        </span>
+                                      </div>
+
+                                      <div className="grid grid-cols-5 gap-1.5">
+                                        {CROSSFADE_PRESETS.map((sec) => {
+                                          const active = crossfadeSec === sec;
+                                          return (
+                                            <button
+                                              key={sec}
+                                              type="button"
+                                              onClick={() =>
+                                                setCrossfadeSec(sec)
+                                              }
+                                              className={`btn-press rounded-full border py-1 font-mono text-[11px] font-medium tabular-nums ${
+                                                active
+                                                  ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                                  : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]'
+                                              }`}
+                                            >
+                                              {sec === 0 ? '无缝' : `${sec}s`}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+
+                                      <GlassFader
+                                        value={crossfadeSec}
+                                        min={0}
+                                        max={12}
+                                        step={1}
+                                        detentValue={0}
+                                        ariaLabel="无缝切歌交叉淡化秒数"
+                                        onChange={(v) =>
+                                          setCrossfadeSec(Math.round(v))
+                                        }
+                                      />
+                                    </div>
+
+                                    <div className="h-px bg-[var(--glass-border)]" />
+
+                                    {/* Playback Speed */}
+                                    <div className="space-y-2.5">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+                                          播放倍速
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => setPlaybackRate(1)}
+                                          title="点击恢复 1.00x 原速"
+                                          className="font-mono text-[12px] font-semibold tabular-nums text-[var(--text-primary)] hover:text-[var(--accent)]"
+                                        >
+                                          {playbackRate.toFixed(2)}x
+                                        </button>
+                                      </div>
+
+                                      <div className="grid grid-cols-6 gap-1.5">
+                                        {SPEED_PRESETS.map((spd) => {
+                                          const active =
+                                            Math.abs(playbackRate - spd) < 0.02;
+                                          return (
+                                            <button
+                                              key={spd}
+                                              type="button"
+                                              onClick={() =>
+                                                setPlaybackRate(spd)
+                                              }
+                                              className={`btn-press rounded-full border py-1 font-mono text-[10.5px] font-medium tabular-nums ${
+                                                active
+                                                  ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                                  : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]'
+                                              }`}
+                                            >
+                                              {spd}x
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+
+                                      <GlassFader
+                                        value={playbackRate}
+                                        min={0.5}
+                                        max={2.0}
+                                        step={0.05}
+                                        detentValue={1}
+                                        detentRadius={0.03}
+                                        accentColor="var(--accent-secondary)"
+                                        ariaLabel="播放倍速调节"
+                                        onChange={(v) => setPlaybackRate(v)}
+                                      />
+
+                                      <div className="flex items-center justify-between pt-0.5">
+                                        <div>
+                                          <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                                            保持原唱音高
+                                          </span>
+                                          <span className="ml-2 text-[11px] text-[var(--text-tertiary)]">
+                                            关闭后呈黑胶变调
+                                          </span>
+                                        </div>
+                                        <SettingsSwitch
+                                          checked={preservesPitch}
+                                          onChange={setPreservesPitch}
+                                          label="保持原唱音高"
+                                        />
+                                      </div>
+                                    </div>
+                                  </section>
+
+                                  {/* Bento 4 · 睡眠定时与流光底色 */}
+                                  <section
+                                    className="flex flex-col justify-between gap-4 rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-5"
+                                    style={{
+                                      boxShadow: 'var(--glass-highlight)',
+                                    }}
+                                  >
+                                    {/* Upper: Sleep Timer */}
+                                    <div className="space-y-2.5">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2">
+                                          <Timer className="h-4 w-4 text-[var(--vip-gold)]" />
+                                          <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                                            睡眠定时与流光底色
+                                          </h3>
+                                          <span className="text-[10.5px] text-[var(--text-tertiary)]">
+                                            15s 柔淡
+                                          </span>
+                                        </div>
+
+                                        {hasActiveSleepTimer && (
+                                          <div
+                                            className={`relative inline-flex items-center overflow-hidden rounded-full border ${SETTINGS_TONE.warn.badge}`}
+                                          >
+                                            <span
+                                              aria-hidden="true"
+                                              className="pointer-events-none absolute inset-0 origin-left bg-[var(--tone-warn-fg)] opacity-15 transition-transform duration-300"
+                                              style={{
+                                                transform: `scaleX(${sleepProgressRatio.toFixed(4)})`,
+                                              }}
+                                            />
+                                            <span
+                                              className={`relative z-10 inline-flex items-center pl-2.5 pr-1.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums ${
+                                                isSleepWarmBreathing &&
+                                                !prefersReducedMotion
+                                                  ? 'animate-pulse'
+                                                  : ''
+                                              }`}
+                                            >
+                                              {sleepCapsuleReadoutText}
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={
+                                                handleExtendSleepTimer10Min
+                                              }
+                                              title="在当前剩余时间基础上顺延 10 分钟"
+                                              className="btn-press relative z-10 border-l border-[var(--tone-warn-border)] px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums hover:opacity-80"
+                                            >
+                                              +10分
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={clearSleepTimer}
+                                              aria-label="取消睡眠定时"
+                                              title="取消睡眠定时"
+                                              className="btn-press relative z-10 flex h-5 w-5 items-center justify-center border-l border-[var(--tone-warn-border)] pr-0.5 hover:opacity-80"
+                                            >
+                                              <X className="h-3 w-3" />
+                                            </button>
+                                          </div>
+                                        )}
+                                      </div>
+
+                                      <div className="grid grid-cols-6 gap-1.5">
+                                        {SLEEP_PRESETS.map((item) => {
+                                          const isPresetActive =
+                                            Boolean(sleepTimerEndAt) &&
+                                            !sleepTimerAfterCurrent &&
+                                            selectedSleepPresetMin ===
+                                              item.minutes;
+                                          return (
+                                            <button
+                                              key={item.minutes}
+                                              type="button"
+                                              aria-pressed={isPresetActive}
+                                              onClick={() =>
+                                                handleSelectSleepPreset(
+                                                  item.minutes
+                                                )
+                                              }
+                                              className={`btn-press rounded-full border py-1 text-[11px] font-medium tabular-nums ${
+                                                isPresetActive
+                                                  ? SETTINGS_TONE.warn.badge
+                                                  : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]'
+                                              }`}
+                                            >
+                                              {item.label}
+                                            </button>
+                                          );
+                                        })}
+
+                                        <div
+                                          className="col-span-2 flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] pl-2 pr-1"
+                                          style={{
+                                            boxShadow: CONTROL_WELL_SHADOW,
+                                          }}
+                                        >
+                                          <input
+                                            type="number"
+                                            min={1}
+                                            max={240}
+                                            value={customSleepMinutes}
+                                            onChange={(e) =>
+                                              setCustomSleepMinutes(
+                                                e.target.value
+                                              )
+                                            }
+                                            onKeyDown={(e) => {
+                                              if (e.key === 'Enter') {
+                                                handleApplyCustomSleepMinutes();
+                                              }
+                                            }}
+                                            aria-label="自定义睡眠定时分钟数"
+                                            className="w-full min-w-0 bg-transparent text-center font-mono text-[11px] tabular-nums text-[var(--text-primary)] outline-none"
+                                          />
+                                          <button
+                                            type="button"
+                                            onClick={
+                                              handleApplyCustomSleepMinutes
+                                            }
+                                            className="btn-press shrink-0 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent-ink)]"
+                                          >
+                                            分
+                                          </button>
+                                        </div>
+                                      </div>
+
+                                      <div className="grid grid-cols-2 gap-2">
+                                        <button
+                                          type="button"
+                                          aria-pressed={sleepTimerAfterCurrent}
+                                          onClick={() =>
+                                            setSleepTimerAfterCurrent(
+                                              !sleepTimerAfterCurrent
+                                            )
+                                          }
+                                          className={`btn-press flex items-center justify-between rounded-[12px] border px-3 py-1.5 text-[11.5px] font-medium ${
+                                            sleepTimerAfterCurrent
+                                              ? SETTINGS_TONE.warn.badge
+                                              : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]'
+                                          }`}
+                                        >
+                                          <span className="truncate">
+                                            播完本首停
+                                          </span>
+                                          <span className="shrink-0 text-[10.5px] opacity-85">
+                                            {sleepTimerAfterCurrent
+                                              ? '开'
+                                              : '关'}
+                                          </span>
+                                        </button>
+
+                                        <button
+                                          type="button"
+                                          aria-pressed={sleepTimerKeepAmbient}
+                                          onClick={() =>
+                                            setSleepTimerKeepAmbient(
+                                              !sleepTimerKeepAmbient
+                                            )
+                                          }
+                                          className={`btn-press flex items-center justify-between rounded-[12px] border px-3 py-1.5 text-[11.5px] font-medium ${
+                                            sleepTimerKeepAmbient
+                                              ? SETTINGS_TONE.ok.badge
+                                              : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]'
+                                          }`}
+                                        >
+                                          <span className="truncate">
+                                            保留白噪音
+                                          </span>
+                                          <span className="shrink-0 text-[10.5px] opacity-85">
+                                            {sleepTimerKeepAmbient ? '开' : '关'}
+                                          </span>
+                                        </button>
+                                      </div>
+                                    </div>
+
+                                    <div className="h-px bg-[var(--glass-border)]" />
+
+                                    {/* Lower: Ambient Backdrop Intensity */}
+                                    <div className="space-y-2.5">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                                          流光底色
+                                        </span>
+                                        <span className="text-[11px] text-[var(--text-tertiary)]">
+                                          {activeBackdropPresetMeta.desc}
+                                        </span>
+                                      </div>
+
+                                      <SettingsSegmented
+                                        options={backdropOptions}
+                                        value={activeBackdropPresetId}
+                                        onChange={(presetId) => {
+                                          const found =
+                                            AMBIENT_BACKDROP_PRESETS.find(
+                                              (p) => p.id === presetId
+                                            );
+                                          if (found) {
+                                            setBgIntensity(found.bgIntensity);
+                                            setBgBlur(found.bgBlur);
+                                          }
+                                        }}
+                                        layoutId="scaiom-studio-backdrop-preset"
+                                        ariaLabel="流光底色浓度"
+                                        columns={3}
+                                        fullWidth
+                                        size="sm"
+                                      />
+                                    </div>
+                                  </section>
+                                </motion.div>
+                              )}
+                            </AnimatePresence>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* =================================================== */}
+                      {/* TAB 2 · 氛围白噪音混音台（全局统一玻璃体系）           */}
+                      {/* =================================================== */}
+                      {activeTab === 'ambient' && (
+                        <div className="flex flex-1 flex-col justify-between gap-4">
+                          {/* Top Master Mixer Control Bar */}
+                          <section
+                            className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] px-4 py-3"
+                            style={{ boxShadow: 'var(--glass-highlight)' }}
+                          >
+                            <div className="flex items-center gap-2.5">
+                              <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                                氛围白噪音
+                              </h3>
+                              <span className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-[var(--text-tertiary)]">
+                                {studio.activeAmbientCount} / 4 轨
+                              </span>
+                              {studio.ambientDuckingActive && (
+                                <span className="rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-ink)]">
+                                  自动闪避中
+                                </span>
                               )}
                             </div>
 
-                            <div className="max-h-[296px] flex-1 space-y-1 overflow-y-auto pr-1">
-                              {selectableLyrics.map(({ idx, line }) => {
-                                const checked = selectedLyricIndices.includes(idx);
+                            <div className="flex flex-wrap items-center gap-2.5">
+                              {/* Master Ambient Volume Glass Fader */}
+                              <div
+                                className="flex w-52 items-center gap-2.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-3 py-1"
+                                style={{ boxShadow: CONTROL_WELL_SHADOW }}
+                              >
+                                <span className="shrink-0 text-[11px] text-[var(--text-secondary)]">
+                                  总音量
+                                </span>
+                                <GlassFader
+                                  value={studio.ambientMasterVolume}
+                                  min={0}
+                                  max={1}
+                                  step={0.01}
+                                  ariaLabel="整体氛围混音量"
+                                  onChange={(v) =>
+                                    audioStudio.setAmbientMasterVolume(v)
+                                  }
+                                />
+                                <span className="w-8 shrink-0 text-right font-mono text-[11px] font-medium tabular-nums text-[var(--text-primary)]">
+                                  {Math.round(studio.ambientMasterVolume * 100)}%
+                                </span>
+                              </div>
+
+                              {/* Auto-duck with unified SettingsSwitch */}
+                              <div
+                                className="flex items-center gap-2 pl-1"
+                                title="播放音乐时自动将白噪音平滑闪避至 38%，暂停时轻柔回升"
+                              >
+                                <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                                  播歌闪避
+                                </span>
+                                <SettingsSwitch
+                                  checked={studio.ambientAutoDuck}
+                                  onChange={(next) =>
+                                    audioStudio.setAmbientAutoDuck(next)
+                                  }
+                                  label="切换播歌自动闪避"
+                                />
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => audioStudio.toggleAmbientMuted()}
+                                className={`btn-press inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[11.5px] font-medium ${
+                                  studio.ambientMuted
+                                    ? SETTINGS_TONE.err.badge
+                                    : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
+                                }`}
+                              >
+                                {studio.ambientMuted ? (
+                                  <VolumeX className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Volume2 className="h-3.5 w-3.5" />
+                                )}
+                                <span>
+                                  {studio.ambientMuted ? '已静音' : '静音'}
+                                </span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={studio.activeAmbientCount === 0}
+                                onClick={() => audioStudio.stopAllAmbient()}
+                                className="btn-press inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-3 text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-40"
+                              >
+                                <Power className="h-3.5 w-3.5" />
+                                <span>全部停止</span>
+                              </button>
+                            </div>
+                          </section>
+
+                          {/* 2x2 Procedural Soundscape Cards */}
+                          <div className="grid flex-1 grid-cols-1 gap-4 sm:grid-cols-2 sm:auto-rows-fr">
+                            {AMBIENT_TRACKS.map((track) => {
+                              const state = studio.ambientTracks[track.id];
+                              const isAudible =
+                                state.enabled && !studio.ambientMuted;
+                              const pct = Math.round(state.volume * 100);
+                              return (
+                                <div
+                                  key={track.id}
+                                  className="relative flex min-h-[196px] flex-col justify-between gap-3.5 overflow-hidden rounded-[20px] border p-5 transition-[background-color,border-color,box-shadow] duration-200"
+                                  style={{
+                                    borderColor: state.enabled
+                                      ? `color-mix(in oklab, ${track.accentHex} 42%, var(--glass-border))`
+                                      : 'var(--glass-border)',
+                                    background: state.enabled
+                                      ? `linear-gradient(145deg, color-mix(in oklab, ${track.accentHex} 11%, var(--glass-bg)) 0%, var(--glass-bg) 72%)`
+                                      : 'var(--glass-bg)',
+                                    boxShadow: isAudible
+                                      ? `var(--glass-highlight), 0 12px 30px -14px color-mix(in oklab, ${track.accentHex} 38%, transparent)`
+                                      : 'var(--glass-highlight)',
+                                  }}
+                                >
+                                  {state.enabled && (
+                                    <div
+                                      aria-hidden="true"
+                                      className="pointer-events-none absolute -right-10 -top-10 h-32 w-32 rounded-full opacity-20 blur-2xl"
+                                      style={{ background: track.accentHex }}
+                                    />
+                                  )}
+
+                                  {/* Top Row */}
+                                  <div className="relative z-10 flex items-start justify-between gap-3">
+                                    <div className="flex items-center gap-3.5">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          audioStudio.toggleAmbientTrack(
+                                            track.id
+                                          )
+                                        }
+                                        aria-label={`切换 ${track.name}`}
+                                        className="btn-press flex h-11 w-11 shrink-0 items-center justify-center rounded-[13px] border"
+                                        style={{
+                                          borderColor: state.enabled
+                                            ? `color-mix(in oklab, ${track.accentHex} 48%, var(--glass-border))`
+                                            : 'var(--glass-border)',
+                                          background: state.enabled
+                                            ? `color-mix(in oklab, ${track.accentHex} 16%, var(--glass-bg-inset))`
+                                            : 'var(--glass-bg-inset)',
+                                          color: state.enabled
+                                            ? track.accentHex
+                                            : 'var(--text-secondary)',
+                                        }}
+                                      >
+                                        <AmbientTrackIcon
+                                          id={track.id}
+                                          className={`h-5 w-5 ${
+                                            track.id === 'vinyl' &&
+                                            isAudible &&
+                                            !prefersReducedMotion
+                                              ? 'animate-[spin_6s_linear_infinite]'
+                                              : ''
+                                          }`}
+                                        />
+                                      </button>
+
+                                      <div>
+                                        <div className="flex items-center gap-2">
+                                          <h4 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+                                            {track.name}
+                                          </h4>
+                                          <span
+                                            className="rounded-full border px-2 py-[1px] text-[9.5px] font-semibold tracking-wide"
+                                            style={{
+                                              borderColor: state.enabled
+                                                ? `color-mix(in oklab, ${track.accentHex} 38%, var(--glass-border))`
+                                                : 'var(--glass-border)',
+                                              background: state.enabled
+                                                ? `color-mix(in oklab, ${track.accentHex} 12%, transparent)`
+                                                : 'var(--glass-bg-inset)',
+                                              color: state.enabled
+                                                ? track.accentHex
+                                                : 'var(--text-tertiary)',
+                                            }}
+                                          >
+                                            {isAudible
+                                              ? 'ON AIR'
+                                              : state.enabled
+                                                ? 'MUTED'
+                                                : 'IDLE'}
+                                          </span>
+                                        </div>
+                                        <p className="mt-0.5 text-[11.5px] text-[var(--text-tertiary)]">
+                                          {track.subtitle}
+                                        </p>
+                                      </div>
+                                    </div>
+
+                                    <SettingsSwitch
+                                      checked={state.enabled}
+                                      onChange={() =>
+                                        audioStudio.toggleAmbientTrack(track.id)
+                                      }
+                                      label={`${track.name}开关`}
+                                    />
+                                  </div>
+
+                                  {/* Live Phase & Impulse Audio-Reactive Strip */}
+                                  <div className="relative z-10">
+                                    <AmbientVisualizerCanvas
+                                      trackId={track.id}
+                                      accentHex={track.accentHex}
+                                      active={isAudible}
+                                      themeMode={themeMode}
+                                      reducedMotion={prefersReducedMotion}
+                                    />
+                                  </div>
+
+                                  {/* Recessed Glass Fader Well */}
+                                  <div
+                                    className="relative z-10 space-y-1.5 rounded-[12px] border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-3.5 py-2.5"
+                                    style={{ boxShadow: CONTROL_WELL_SHADOW }}
+                                  >
+                                    <div className="flex items-center justify-between text-[11px]">
+                                      <span className="text-[var(--text-tertiary)]">
+                                        独立轨道音量
+                                      </span>
+                                      <span
+                                        className="font-mono text-[12px] font-semibold tabular-nums"
+                                        style={{
+                                          color: state.enabled
+                                            ? track.accentHex
+                                            : 'var(--text-secondary)',
+                                        }}
+                                      >
+                                        {pct}%
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-3">
+                                      <Volume2
+                                        className="h-3.5 w-3.5 shrink-0"
+                                        style={{
+                                          color: state.enabled
+                                            ? track.accentHex
+                                            : 'var(--text-tertiary)',
+                                        }}
+                                      />
+                                      <GlassFader
+                                        value={state.volume}
+                                        min={0}
+                                        max={1}
+                                        step={0.01}
+                                        accentColor={track.accentHex}
+                                        ariaLabel={`${track.name}音量`}
+                                        onChange={(v) =>
+                                          audioStudio.setAmbientTrackVolume(
+                                            track.id,
+                                            v
+                                          )
+                                        }
+                                      />
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          {/* Curated Scene Presets */}
+                          <section
+                            className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] px-4 py-3"
+                            style={{ boxShadow: 'var(--glass-highlight)' }}
+                          >
+                            <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                              预设场景
+                            </span>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {AMBIENT_SCENE_PRESETS.map((scene) => {
+                                const isSceneActive = AMBIENT_TRACKS.every(
+                                  (t) => {
+                                    const expected = scene.tracks[t.id];
+                                    const cur = studio.ambientTracks[t.id];
+                                    if (expected === undefined)
+                                      return !cur.enabled;
+                                    return (
+                                      cur.enabled &&
+                                      Math.abs(cur.volume - expected) < 0.03
+                                    );
+                                  }
+                                );
                                 return (
                                   <button
-                                    key={`${idx}-${line.startMs}`}
+                                    key={scene.id}
                                     type="button"
-                                    onClick={() => toggleLyricLine(idx)}
-                                    className={`btn-press flex w-full items-start gap-2 rounded-xl border px-2.5 py-1.5 text-left transition-colors ${
-                                      checked
-                                        ? 'border-[var(--accent-glow)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
-                                        : 'border-transparent bg-[var(--glass-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
+                                    onClick={() =>
+                                      audioStudio.applyAmbientScene(scene)
+                                    }
+                                    className={`btn-press rounded-full border px-3.5 py-1.5 text-[12px] font-medium ${
+                                      isSceneActive
+                                        ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                        : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-primary)] hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)]'
                                     }`}
                                   >
-                                    <span
-                                      className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-md border ${
-                                        checked
-                                          ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
-                                          : 'border-[var(--glass-border-strong)] bg-transparent'
-                                      }`}
-                                    >
-                                      {checked && <Check className="h-2.5 w-2.5" strokeWidth={3} />}
-                                    </span>
-                                    <div className="min-w-0 flex-1">
-                                      <p className="text-[11.5px] leading-snug">
-                                        {line.text}
-                                      </p>
-                                      {posterShowTrans && line.trans && (
-                                        <p className="mt-0.5 text-[10px] text-[var(--text-tertiary)] leading-snug">
-                                          {line.trans}
-                                        </p>
-                                      )}
-                                    </div>
+                                    {scene.name}
                                   </button>
                                 );
                               })}
                             </div>
-                          </>
-                        ) : (
-                          <div className="flex flex-1 flex-col gap-1.5">
-                            <p className="text-[10.5px] text-[var(--text-tertiary)]">
-                              {selectableLyrics.length === 0
-                                ? '当前歌曲暂无歌词，可自由输入 1–4 行金句（每行一句）'
-                                : '自由编辑 1–4 行海报金句（每行一句），实时同步预览'}
-                            </p>
-                            <textarea
-                              value={posterManualText}
-                              onChange={(e) => setPosterManualText(e.target.value)}
-                              rows={6}
-                              placeholder="在这里输入想定格在海报上的歌词或心情金句（最多 4 行）..."
-                              className="min-h-[160px] flex-1 resize-none rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-3 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-glow)]"
-                            />
-                            <p className="text-[10px] text-[var(--text-tertiary)]">
-                              当前有效行数：{posterLines.length} / 4 行
-                            </p>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </section>
+                          </section>
+                        </div>
+                      )}
+
+                      {/* =================================================== */}
+                      {/* TAB 3 · 听歌档案 & 高清自适应歌词海报工坊              */}
+                      {/* =================================================== */}
+                      {activeTab === 'archive' && (
+                        <div className="grid flex-1 grid-cols-1 gap-4 lg:grid-cols-[0.88fr_1.22fr]">
+                          <ListeningArchivePanel
+                            onPlaySong={handlePlayStatSong}
+                            onOpenArtist={(artist) => {
+                              openArtist(artist);
+                              onClose();
+                            }}
+                            onOpenAnnualReport={() =>
+                              setAnnualReportOpen(true)
+                            }
+                            onOpenCloudSyncSettings={
+                              handleOpenCloudSyncSettings
+                            }
+                            cloudSyncBadge={cloudSyncBadge}
+                          />
+
+                          {/* HD Lyric Poster Studio */}
+                          <section
+                            className="flex flex-col gap-3 rounded-[20px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-4"
+                            style={{ boxShadow: 'var(--glass-highlight)' }}
+                          >
+                            {/* Header: Title + Resolution + Platform Chip + Aspect Ratio */}
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <ImageIcon className="h-4 w-4 text-[var(--accent)]" />
+                                <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                                  歌词海报
+                                </h3>
+                                <span className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2 py-0.5 font-mono text-[10px] tabular-nums text-[var(--text-tertiary)]">
+                                  {posterDims.label}
+                                </span>
+                                {resolvedPosterPlatformBadge.visible ? (
+                                  <span className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                                    <span className="inline-flex items-center gap-0.5">
+                                      {resolvedPosterPlatformBadge.dots.map(
+                                        (dotColor, idx) => (
+                                          <span
+                                            key={`${dotColor}-${idx}`}
+                                            className="h-1.5 w-1.5 rounded-full"
+                                            style={{ backgroundColor: dotColor }}
+                                          />
+                                        )
+                                      )}
+                                    </span>
+                                    <span>
+                                      {resolvedPosterPlatformBadge.shortLabel}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2 py-0.5 text-[10px] text-[var(--text-tertiary)]">
+                                    纯享无署名
+                                  </span>
+                                )}
+                              </div>
+
+                              <SettingsSegmented
+                                options={posterAspectOptions}
+                                value={posterAspect}
+                                onChange={setPosterAspect}
+                                layoutId="scaiom-studio-poster-aspect"
+                                ariaLabel="海报画幅比例"
+                                size="sm"
+                                buttonClassName="font-mono tabular-nums px-2"
+                              />
+                            </div>
+
+                            {/* 6 Curated Poster Style Switcher */}
+                            <div
+                              role="radiogroup"
+                              aria-label="海报视觉样式"
+                              className="grid grid-cols-3 gap-1.5 sm:grid-cols-6"
+                            >
+                              {POSTER_STYLES.map((st) => {
+                                const active = posterStyle === st.id;
+                                return (
+                                  <button
+                                    key={st.id}
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={active}
+                                    title={`${st.label}：${st.desc}`}
+                                    onClick={() => setPosterStyle(st.id)}
+                                    className={`btn-press flex items-center justify-center gap-1.5 rounded-full border px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                                      active
+                                        ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                        : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]'
+                                    }`}
+                                  >
+                                    <span
+                                      aria-hidden="true"
+                                      className="h-2.5 w-2.5 shrink-0 rounded-full border border-white/25"
+                                      style={{
+                                        background: `linear-gradient(135deg, ${st.swatch[0]} 50%, ${st.swatch[1]} 50%)`,
+                                      }}
+                                    />
+                                    <span className="truncate">
+                                      {st.shortLabel}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 sm:grid-cols-[206px_1fr]">
+                              {/* Left Column: Live Preview + Export Actions + Typography Controls */}
+                              <div className="flex flex-col items-center gap-2.5">
+                                <div
+                                  style={{ boxShadow: 'var(--glass-shadow-sm)' }}
+                                  className={`relative overflow-hidden rounded-[14px] border border-[var(--glass-border-strong)] ${
+                                    posterAspect === '9:16'
+                                      ? 'w-[168px]'
+                                      : 'w-full max-w-[206px]'
+                                  }`}
+                                >
+                                  <canvas
+                                    ref={handlePosterCanvasRef}
+                                    aria-label="高清歌词海报实时预览"
+                                    className={`block ${activeAspectMeta.aspectClass} w-full object-cover`}
+                                  />
+                                  {posterLoadingCover && (
+                                    <div className="absolute inset-0 flex items-center justify-center bg-black/35 backdrop-blur-sm">
+                                      <Disc3 className="h-6 w-6 animate-spin text-white/90" />
+                                    </div>
+                                  )}
+
+                                  {/* Zero-CLS floating status toast */}
+                                  <AnimatePresence>
+                                    {posterToast && (
+                                      <motion.div
+                                        key={posterToast.text}
+                                        role="status"
+                                        initial={
+                                          prefersReducedMotion
+                                            ? { opacity: 0 }
+                                            : { opacity: 0, y: 6, scale: 0.96 }
+                                        }
+                                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                                        exit={
+                                          prefersReducedMotion
+                                            ? { opacity: 0 }
+                                            : { opacity: 0, y: 4, scale: 0.97 }
+                                        }
+                                        transition={{
+                                          duration: 0.16,
+                                          ease: EASE_OUT_CUBIC,
+                                        }}
+                                        className="pointer-events-none absolute inset-x-2.5 bottom-2.5 z-20 flex justify-center"
+                                      >
+                                        <span
+                                          className={`max-w-full rounded-full border px-2.5 py-1 text-center text-[10px] font-medium backdrop-blur-xl shadow-lg ${
+                                            posterToast.kind === 'ok'
+                                              ? 'border-[var(--tone-ok-border)] bg-[var(--glass-popover-bg)] text-[var(--tone-ok-fg)]'
+                                              : 'border-[var(--tone-err-border)] bg-[var(--glass-popover-bg)] text-[var(--tone-err-fg)]'
+                                          }`}
+                                        >
+                                          {posterToast.text}
+                                        </span>
+                                      </motion.div>
+                                    )}
+                                  </AnimatePresence>
+                                </div>
+
+                                <div className="grid w-full max-w-[206px] grid-cols-2 gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={posterBusy !== null}
+                                    onClick={() => void handleCopyPoster()}
+                                    className="btn-press inline-flex items-center justify-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)] hover:opacity-90 disabled:opacity-50"
+                                  >
+                                    <AnimatePresence mode="wait" initial={false}>
+                                      {posterBusy === 'copy' ? (
+                                        <motion.span
+                                          key="copy-busy"
+                                          initial={{ opacity: 0 }}
+                                          animate={{ opacity: 1 }}
+                                          exit={{ opacity: 0 }}
+                                          transition={{ duration: 0.12 }}
+                                          className="inline-flex items-center gap-1.5"
+                                        >
+                                          <Disc3 className="h-3.5 w-3.5 animate-spin" />
+                                          <span>复制中</span>
+                                        </motion.span>
+                                      ) : posterSuccess === 'copy' ? (
+                                        <motion.span
+                                          key="copy-ok"
+                                          initial={
+                                            prefersReducedMotion
+                                              ? { opacity: 0 }
+                                              : {
+                                                  opacity: 0,
+                                                  filter: 'blur(2px)',
+                                                }
+                                          }
+                                          animate={{
+                                            opacity: 1,
+                                            filter: 'blur(0px)',
+                                          }}
+                                          exit={{ opacity: 0 }}
+                                          transition={{ duration: 0.16 }}
+                                          className={`inline-flex items-center gap-1.5 ${SETTINGS_TONE.ok.fg}`}
+                                        >
+                                          <Check className="h-3.5 w-3.5" />
+                                          <span>已复制</span>
+                                        </motion.span>
+                                      ) : (
+                                        <motion.span
+                                          key="copy-idle"
+                                          initial={{ opacity: 0 }}
+                                          animate={{ opacity: 1 }}
+                                          exit={{ opacity: 0 }}
+                                          transition={{ duration: 0.14 }}
+                                          className="inline-flex items-center gap-1.5"
+                                        >
+                                          <Copy className="h-3.5 w-3.5 text-[var(--accent)]" />
+                                          <span>复制海报</span>
+                                        </motion.span>
+                                      )}
+                                    </AnimatePresence>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={posterBusy !== null}
+                                    onClick={() => void handleExportPoster()}
+                                    className="btn-press inline-flex items-center justify-center gap-1.5 rounded-full border border-[var(--glass-border-strong)] bg-[var(--glass-bg-active)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--glass-bg-hover)] disabled:opacity-50"
+                                  >
+                                    <AnimatePresence mode="wait" initial={false}>
+                                      {posterBusy === 'export' ? (
+                                        <motion.span
+                                          key="exp-busy"
+                                          initial={{ opacity: 0 }}
+                                          animate={{ opacity: 1 }}
+                                          exit={{ opacity: 0 }}
+                                          transition={{ duration: 0.12 }}
+                                          className="inline-flex items-center gap-1.5"
+                                        >
+                                          <Disc3 className="h-3.5 w-3.5 animate-spin" />
+                                          <span>导出中</span>
+                                        </motion.span>
+                                      ) : posterSuccess === 'export' ? (
+                                        <motion.span
+                                          key="exp-ok"
+                                          initial={
+                                            prefersReducedMotion
+                                              ? { opacity: 0 }
+                                              : {
+                                                  opacity: 0,
+                                                  filter: 'blur(2px)',
+                                                }
+                                          }
+                                          animate={{
+                                            opacity: 1,
+                                            filter: 'blur(0px)',
+                                          }}
+                                          exit={{ opacity: 0 }}
+                                          transition={{ duration: 0.16 }}
+                                          className={`inline-flex items-center gap-1.5 ${SETTINGS_TONE.ok.fg}`}
+                                        >
+                                          <Check className="h-3.5 w-3.5" />
+                                          <span>已保存</span>
+                                        </motion.span>
+                                      ) : (
+                                        <motion.span
+                                          key="exp-idle"
+                                          initial={{ opacity: 0 }}
+                                          animate={{ opacity: 1 }}
+                                          exit={{ opacity: 0 }}
+                                          transition={{ duration: 0.14 }}
+                                          className="inline-flex items-center gap-1.5"
+                                        >
+                                          <Download className="h-3.5 w-3.5" />
+                                          <span>导出 PNG</span>
+                                        </motion.span>
+                                      )}
+                                    </AnimatePresence>
+                                  </button>
+                                </div>
+
+                                {/* Compact Typography & Element Controls */}
+                                <div
+                                  className="w-full max-w-[206px] space-y-2 rounded-[14px] border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] p-2.5"
+                                  style={{ boxShadow: CONTROL_WELL_SHADOW }}
+                                >
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <span className="shrink-0 text-[10.5px] font-medium text-[var(--text-tertiary)]">
+                                      字号
+                                    </span>
+                                    <SettingsSegmented
+                                      options={posterFontScaleOptions}
+                                      value={posterFontScale}
+                                      onChange={setPosterFontScale}
+                                      layoutId="scaiom-studio-poster-scale"
+                                      ariaLabel="海报字号缩放"
+                                      size="sm"
+                                      buttonClassName="px-1.5 py-0.5 text-[10px]"
+                                    />
+                                  </div>
+
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <span className="shrink-0 text-[10.5px] font-medium text-[var(--text-tertiary)]">
+                                      对齐
+                                    </span>
+                                    <SettingsSegmented
+                                      options={posterAlignOptions}
+                                      value={posterTextAlign}
+                                      onChange={setPosterTextAlign}
+                                      layoutId="scaiom-studio-poster-align"
+                                      ariaLabel="海报歌词对齐方式"
+                                      size="sm"
+                                      buttonClassName="px-1.5 py-0.5 text-[10px]"
+                                    />
+                                  </div>
+
+                                  <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                                    <span className="shrink-0 text-[10.5px] font-medium text-[var(--text-tertiary)]">
+                                      元素
+                                    </span>
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        aria-pressed={posterShowDate}
+                                        onClick={() =>
+                                          setPosterShowDate((v) => !v)
+                                        }
+                                        className={`btn-press rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                                          posterShowDate
+                                            ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                            : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]'
+                                        }`}
+                                      >
+                                        日期
+                                      </button>
+                                      <button
+                                        type="button"
+                                        aria-pressed={posterShowAlbum}
+                                        onClick={() =>
+                                          setPosterShowAlbum((v) => !v)
+                                        }
+                                        className={`btn-press rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                                          posterShowAlbum
+                                            ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                            : 'border-[var(--glass-border)] bg-[var(--glass-bg)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]'
+                                        }`}
+                                      >
+                                        专辑名
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+
+                              {/* Right Column: Font + Platform Attribution + Lyric Picker */}
+                              <div className="flex min-h-0 flex-col gap-2.5">
+                                {/* Font Family Selector */}
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="shrink-0 text-[10.5px] font-medium text-[var(--text-tertiary)]">
+                                    字体
+                                  </span>
+                                  <div className="flex flex-1 flex-wrap items-center gap-1">
+                                    {POSTER_FONTS.map((f) => {
+                                      const active = posterFont === f.id;
+                                      return (
+                                        <button
+                                          key={f.id}
+                                          type="button"
+                                          onClick={() => setPosterFont(f.id)}
+                                          style={{ fontFamily: f.family }}
+                                          className={`btn-press rounded-full border px-2.5 py-0.5 text-[10.5px] font-medium ${
+                                            active
+                                              ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                              : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                          }`}
+                                        >
+                                          {f.shortLabel}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+
+                                {/* Platform Attribution Selector */}
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="shrink-0 text-[10.5px] font-medium text-[var(--text-tertiary)]">
+                                    署名
+                                  </span>
+                                  <div className="flex flex-1 flex-wrap items-center gap-1">
+                                    {POSTER_PLATFORM_MODES.map((pm) => {
+                                      const active =
+                                        posterPlatformMode === pm.id;
+                                      return (
+                                        <button
+                                          key={pm.id}
+                                          type="button"
+                                          title={pm.desc}
+                                          onClick={() =>
+                                            setPosterPlatformMode(pm.id)
+                                          }
+                                          className={`btn-press inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10.5px] font-medium ${
+                                            active
+                                              ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                              : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                          }`}
+                                        >
+                                          {pm.dots.length > 0 && (
+                                            <span className="inline-flex items-center gap-0.5">
+                                              {pm.dots.map((dotColor, idx) => (
+                                                <span
+                                                  key={`${pm.id}-${idx}`}
+                                                  className="h-1.5 w-1.5 rounded-full"
+                                                  style={{
+                                                    backgroundColor: dotColor,
+                                                  }}
+                                                />
+                                              ))}
+                                            </span>
+                                          )}
+                                          <span>{pm.shortLabel}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+
+                                <div className="h-px bg-[var(--glass-border)]" />
+
+                                {/* Song Meta & Quick Lyric Controls */}
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <p className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                                      {currentSong?.title || '未播放歌曲'}
+                                    </p>
+                                    <p className="truncate text-[10.5px] text-[var(--text-tertiary)]">
+                                      {currentSong?.artistText || '自定义文字'}
+                                    </p>
+                                  </div>
+
+                                  <div className="flex shrink-0 items-center gap-1">
+                                    {selectableLyrics.length > 0 && (
+                                      <button
+                                        type="button"
+                                        title="滚动并选中当前正在播放的歌词"
+                                        onClick={handleLocatePlayingLyric}
+                                        className="btn-press inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2.5 py-1 text-[10px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-ink)]"
+                                      >
+                                        <Radio className="h-3 w-3" />
+                                        <span>定位在播</span>
+                                      </button>
+                                    )}
+
+                                    <button
+                                      type="button"
+                                      title="清空已选歌词重新选择"
+                                      onClick={handleClearPosterSelection}
+                                      className="btn-press inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] px-2.5 py-1 text-[10px] font-medium text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]"
+                                    >
+                                      <RotateCcw className="h-3 w-3" />
+                                      <span>清空</span>
+                                    </button>
+
+                                    {selectableLyrics.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setPosterManualMode((v) => !v)
+                                        }
+                                        className={`btn-press inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[10px] font-medium ${
+                                          posterManualMode
+                                            ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                            : 'border-[var(--glass-border)] bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                        }`}
+                                      >
+                                        {posterManualMode ? (
+                                          <>
+                                            <ListMusic className="h-3 w-3" />
+                                            <span>选歌词</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Edit3 className="h-3 w-3" />
+                                            <span>手写</span>
+                                          </>
+                                        )}
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {!posterManualMode &&
+                                selectableLyrics.length > 0 ? (
+                                  <>
+                                    <div className="flex items-center justify-between text-[10.5px] text-[var(--text-tertiary)]">
+                                      <span>
+                                        选择歌词（
+                                        <strong className="font-mono tabular-nums text-[var(--accent)]">
+                                          {selectedLyricIndices.length}/
+                                          {MAX_POSTER_LYRIC_LINES}
+                                        </strong>
+                                        ）
+                                      </span>
+                                      {currentLyrics?.hasTrans && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setPosterShowTrans((v) => !v)
+                                          }
+                                          className={`btn-press rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                            posterShowTrans
+                                              ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                                              : 'bg-[var(--glass-bg-inset)] text-[var(--text-tertiary)]'
+                                          }`}
+                                        >
+                                          {posterShowTrans ? '含译文' : '仅原文'}
+                                        </button>
+                                      )}
+                                    </div>
+
+                                    <div
+                                      ref={lyricListRef}
+                                      onScroll={syncLyricListFade}
+                                      style={buildVerticalScrollMask(
+                                        lyricListFade.top,
+                                        lyricListFade.bottom
+                                      )}
+                                      className="max-h-[300px] flex-1 space-y-1 overflow-y-auto pr-1"
+                                    >
+                                      {selectableLyrics.map(({ idx, line }) => {
+                                        const checked =
+                                          selectedLyricIndices.includes(idx);
+                                        const isNowLine =
+                                          idx === activePlayingLyricIdx;
+                                        return (
+                                          <button
+                                            key={`${idx}-${line.startMs}`}
+                                            type="button"
+                                            data-poster-lyric-idx={idx}
+                                            onClick={() => toggleLyricLine(idx)}
+                                            className={`btn-press btn-press-card flex w-full items-start gap-2 rounded-[12px] border px-2.5 py-1.5 text-left ${
+                                              checked
+                                                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                                                : 'border-transparent bg-[var(--glass-bg-inset)] text-[var(--text-secondary)] hover:border-[var(--glass-border)] hover:bg-[var(--glass-bg-hover)] hover:text-[var(--text-primary)]'
+                                            }`}
+                                          >
+                                            <span
+                                              className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-md border ${
+                                                checked
+                                                  ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
+                                                  : 'border-[var(--glass-border-strong)] bg-transparent'
+                                              }`}
+                                            >
+                                              {checked && (
+                                                <Check
+                                                  className="h-2.5 w-2.5"
+                                                  strokeWidth={3}
+                                                />
+                                              )}
+                                            </span>
+                                            <div className="min-w-0 flex-1">
+                                              <div className="flex items-start justify-between gap-1.5">
+                                                <p className="text-[11.5px] leading-snug">
+                                                  {line.text}
+                                                </p>
+                                                {isNowLine && (
+                                                  <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-[1px] text-[9px] font-semibold text-[var(--accent-ink)]">
+                                                    在播
+                                                  </span>
+                                                )}
+                                              </div>
+                                              {posterShowTrans &&
+                                                line.trans && (
+                                                  <p className="mt-0.5 text-[10px] leading-snug text-[var(--text-tertiary)]">
+                                                    {line.trans}
+                                                  </p>
+                                                )}
+                                            </div>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </>
+                                ) : (
+                                  <div className="flex flex-1 flex-col gap-1.5">
+                                    <p className="text-[10.5px] text-[var(--text-tertiary)]">
+                                      输入 1–{MAX_POSTER_LYRIC_LINES}{' '}
+                                      行文字（每行一句，自动适配字号防截断）
+                                    </p>
+                                    <textarea
+                                      value={posterManualText}
+                                      onChange={(e) =>
+                                        setPosterManualText(e.target.value)
+                                      }
+                                      rows={6}
+                                      placeholder={`输入海报歌词或文字（最多 ${MAX_POSTER_LYRIC_LINES} 行）...`}
+                                      style={{ boxShadow: CONTROL_WELL_SHADOW }}
+                                      className="min-h-[160px] flex-1 resize-none rounded-[14px] border border-[var(--glass-border)] bg-[var(--glass-bg-inset)] p-3 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-border)]"
+                                    />
+                                    <p className="text-[10px] tabular-nums text-[var(--text-tertiary)]">
+                                      当前有效行数：{posterLines.length} /{' '}
+                                      {MAX_POSTER_LYRIC_LINES} 行
+                                    </p>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </section>
+                        </div>
+                      )}
+                    </motion.div>
+                  </AnimatePresence>
                 </div>
-              )}
-            </div>
-          </motion.div>
-        </motion.div>
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>,
+        document.body
       )}
-    </AnimatePresence>,
-    document.body
+      <AnnualReportModal
+        open={annualReportOpen}
+        onClose={() => setAnnualReportOpen(false)}
+        cloudArchive={stats.officialSnapshot}
+        onPlaySong={handlePlayStatSong}
+      />
+    </>
   );
 };
 

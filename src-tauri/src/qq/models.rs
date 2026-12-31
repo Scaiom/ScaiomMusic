@@ -52,6 +52,12 @@ pub struct ArtistRef {
     pub avatar: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliases: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_count: Option<u32>,
 }
 
 /// 专辑引用信息（严格对齐 `AlbumRef`）。
@@ -317,6 +323,85 @@ pub struct ArtistDetail {
     pub platform: Option<String>,
 }
 
+/// 官方听歌排行单曲条目（网易云周榜 / 总榜）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialPlayRecordItem {
+    pub play_count: u64,
+    pub score: u32,
+    pub song: Song,
+}
+
+/// 官方最近播放单曲条目。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialRecentSongItem {
+    pub play_time_ms: u64,
+    pub song: Song,
+}
+
+/// 网易云音乐官方听歌档案聚合数据。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NeteaseArchiveData {
+    pub logged_in: bool,
+    pub user_id: String,
+    pub nickname: String,
+    pub avatar: String,
+    pub level: u32,
+    pub listen_songs: u64,
+    pub create_days: u32,
+    pub create_time_ms: u64,
+    pub week_records: Vec<OfficialPlayRecordItem>,
+    pub all_records: Vec<OfficialPlayRecordItem>,
+    pub recent_songs: Vec<OfficialRecentSongItem>,
+    pub records_private: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// QQ 音乐官方只读听歌报告摘要卡片。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QqReportHighlight {
+    pub title: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+}
+
+/// QQ 音乐官方安全只读听歌档案聚合数据。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QqArchiveData {
+    pub logged_in: bool,
+    pub uin: String,
+    pub nickname: String,
+    pub avatar: String,
+    pub is_vip: bool,
+    pub vip_level: u32,
+    pub music_level: u32,
+    pub vip_score: u64,
+    pub liked_count: u32,
+    pub created_playlist_count: u32,
+    pub fav_playlist_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    pub gene_tags: Vec<String>,
+    pub report_highlights: Vec<QqReportHighlight>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// 双平台官方听歌档案联合快照（严格对齐前端 `CloudArchiveSnapshot`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudArchiveSnapshot {
+    pub fetched_at: u64,
+    pub netease: NeteaseArchiveData,
+    pub qq: QqArchiveData,
+}
+
 /// 判断 MID 是否为有效非占位标识（过滤空串与全零占位串）。
 pub fn is_valid_mid(mid: &str) -> bool {
     let trimmed = mid.trim();
@@ -446,6 +531,9 @@ mod tests {
                 name: "Taylor Swift".to_string(),
                 avatar: None,
                 platform: None,
+                aliases: Some(vec!["霉霉".to_string()]),
+                song_count: Some(420),
+                album_count: Some(28),
             }],
             artist_text: "Taylor Swift".to_string(),
             album: AlbumRef {
@@ -477,6 +565,22 @@ mod tests {
         assert_eq!(val["mvId"], "mv123");
         assert_eq!(val["accentColor"], "#d87aa2");
         assert!(val.get("subtitle").is_none());
+        assert_eq!(val["artists"][0]["aliases"][0], "霉霉");
+        assert_eq!(val["artists"][0]["songCount"], 420);
+        assert_eq!(val["artists"][0]["albumCount"], 28);
+
+        // 验证旧版缺省 aliases/songCount/albumCount 的 JSON 100% 向后兼容反序列化，且 None 时省略序列化
+        let legacy_artist: ArtistRef = serde_json::from_str(
+            r#"{"id":6452,"mid":"6452","name":"周杰伦"}"#,
+        )
+        .expect("legacy artist json should deserialize");
+        assert_eq!(legacy_artist.aliases, None);
+        assert_eq!(legacy_artist.song_count, None);
+        assert_eq!(legacy_artist.album_count, None);
+        let legacy_val = serde_json::to_value(&legacy_artist).expect("legacy artist serialize");
+        assert!(legacy_val.get("aliases").is_none());
+        assert!(legacy_val.get("songCount").is_none());
+        assert!(legacy_val.get("albumCount").is_none());
 
         let home = HomeFeed {
             greeting: Some("晚安".to_string()),
@@ -550,5 +654,99 @@ mod tests {
         );
         assert_eq!(discover_val["categories"][0]["name"], "全部精选");
         assert!(discover_val.get("newAlbums").is_some());
+    }
+
+    #[test]
+    fn test_cloud_archive_snapshot_camel_case_serialization() {
+        let song = Song {
+            id: 186016,
+            mid: "186016".to_string(),
+            title: "晴天".to_string(),
+            artist_text: "周杰伦".to_string(),
+            platform: Some("netease".to_string()),
+            ..Song::default()
+        };
+        let snapshot = CloudArchiveSnapshot {
+            fetched_at: 1_798_547_900_000,
+            netease: NeteaseArchiveData {
+                logged_in: true,
+                user_id: "32953014".to_string(),
+                nickname: "雾枝".to_string(),
+                avatar: "https://p1.music.126.net/a.jpg".to_string(),
+                level: 9,
+                listen_songs: 12_345,
+                create_days: 2_800,
+                create_time_ms: 1_550_000_000_000,
+                week_records: vec![OfficialPlayRecordItem {
+                    play_count: 18,
+                    score: 100,
+                    song: song.clone(),
+                }],
+                all_records: vec![OfficialPlayRecordItem {
+                    play_count: 0,
+                    score: 86,
+                    song: song.clone(),
+                }],
+                recent_songs: vec![OfficialRecentSongItem {
+                    play_time_ms: 1_798_547_800_000,
+                    song,
+                }],
+                records_private: false,
+                note: None,
+            },
+            qq: QqArchiveData {
+                logged_in: true,
+                uin: "10086".to_string(),
+                nickname: "Scaiom".to_string(),
+                avatar: DEFAULT_AVATAR_URL.to_string(),
+                is_vip: true,
+                vip_level: 8,
+                music_level: 6,
+                vip_score: 52_000,
+                liked_count: 420,
+                created_playlist_count: 12,
+                fav_playlist_count: 35,
+                signature: Some("只听好歌".to_string()),
+                gene_tags: vec!["华语流行".to_string(), "ACG".to_string()],
+                report_highlights: vec![QqReportHighlight {
+                    title: "年度最爱流派".to_string(),
+                    value: "华语流行".to_string(),
+                    subtitle: Some("占比 62%".to_string()),
+                }],
+                note: Some("只读说明".to_string()),
+            },
+        };
+
+        let val = serde_json::to_value(&snapshot).expect("snapshot should serialize");
+        assert_eq!(val["fetchedAt"], 1_798_547_900_000u64);
+        assert_eq!(val["netease"]["loggedIn"], true);
+        assert_eq!(val["netease"]["userId"], "32953014");
+        assert_eq!(val["netease"]["listenSongs"], 12_345);
+        assert_eq!(val["netease"]["createDays"], 2_800);
+        assert_eq!(val["netease"]["createTimeMs"], 1_550_000_000_000u64);
+        assert_eq!(val["netease"]["recordsPrivate"], false);
+        assert!(val["netease"].get("note").is_none());
+        assert_eq!(val["netease"]["weekRecords"][0]["playCount"], 18);
+        assert_eq!(val["netease"]["weekRecords"][0]["score"], 100);
+        assert_eq!(val["netease"]["allRecords"][0]["playCount"], 0);
+        assert_eq!(
+            val["netease"]["recentSongs"][0]["playTimeMs"],
+            1_798_547_800_000u64
+        );
+
+        assert_eq!(val["qq"]["loggedIn"], true);
+        assert_eq!(val["qq"]["isVip"], true);
+        assert_eq!(val["qq"]["vipLevel"], 8);
+        assert_eq!(val["qq"]["musicLevel"], 6);
+        assert_eq!(val["qq"]["vipScore"], 52_000);
+        assert_eq!(val["qq"]["likedCount"], 420);
+        assert_eq!(val["qq"]["createdPlaylistCount"], 12);
+        assert_eq!(val["qq"]["favPlaylistCount"], 35);
+        assert_eq!(val["qq"]["signature"], "只听好歌");
+        assert_eq!(val["qq"]["geneTags"][0], "华语流行");
+        assert_eq!(val["qq"]["reportHighlights"][0]["title"], "年度最爱流派");
+        assert_eq!(val["qq"]["reportHighlights"][0]["value"], "华语流行");
+        assert_eq!(val["qq"]["reportHighlights"][0]["subtitle"], "占比 62%");
+        assert_eq!(val["qq"]["note"], "只读说明");
     }
 }

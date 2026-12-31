@@ -1,8 +1,39 @@
 import { invoke } from '@tauri-apps/api/core';
 import { isTauriRuntime } from './api';
+import {
+  DEFAULT_DARK_PALETTE,
+  blendPalettes,
+  buildMonochromePalette,
+  buildPaletteFromAccent,
+  colorDistSq,
+  harmonizePalette,
+  hexToRgb,
+  hslToRgb,
+  mixRgbPerceptual,
+  oklabToRgb,
+  rgbToHex,
+  rgbToHsl,
+  rgbToOklab,
+  type Oklab,
+  type Palette4,
+  type RGB,
+} from '../utils/backdropColorMath';
 
-export type RGB = [number, number, number];
-export type Palette4 = [RGB, RGB, RGB, RGB];
+export {
+  DEFAULT_DARK_PALETTE,
+  blendPalettes,
+  buildPaletteFromAccent,
+  hexToRgb,
+  hslToRgb,
+  mixRgbPerceptual,
+  oklabToRgb,
+  rgbToHex,
+  rgbToHsl,
+  rgbToOklab,
+  type Oklab,
+  type Palette4,
+  type RGB,
+};
 
 export interface LoadedArtwork {
   url: string;
@@ -16,13 +47,6 @@ const MAX_ARTWORK_DIMENSION = 300;
 const RESIZE_PIXEL_THRESHOLD = 100_000;
 const ARTWORK_CACHE_LIMIT = 24;
 
-export const DEFAULT_DARK_PALETTE: Palette4 = [
-  [34, 28, 52],
-  [184, 96, 134],
-  [104, 146, 214],
-  [234, 186, 206],
-];
-
 interface FetchArtworkResult {
   artwork: LoadedArtwork;
   isFallback: boolean;
@@ -31,8 +55,143 @@ interface FetchArtworkResult {
 const resolvedArtworkCache = new Map<string, LoadedArtwork>();
 const inFlightArtworkLoads = new Map<string, Promise<FetchArtworkResult>>();
 
-function normalizeCoverUrl(coverUrl?: string | null): string {
-  return typeof coverUrl === 'string' ? coverUrl.trim() : '';
+const LOCAL_HTTP_HOST_RE =
+  /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|asset\.localhost)(?:[:/?#]|$)/i;
+const QQ_ALBUM_COVER_SIZE_RE = /T002R(\d+)x(\d+)M000/i;
+const NETEASE_CDN_HOST_RE = /^https?:\/\/[^/?#]*126\.net\//i;
+const NETEASE_PARAM_SIZE_RE = /([?&])param=(\d+)y(\d+)(?=&|#|$)/i;
+
+function isInlineOrLocalCoverUrl(url: string): boolean {
+  return (
+    url.startsWith('data:') ||
+    url.startsWith('blob:') ||
+    (url.startsWith('/') && !url.startsWith('//')) ||
+    url.startsWith('asset:') ||
+    url.startsWith('tauri:') ||
+    LOCAL_HTTP_HOST_RE.test(url)
+  );
+}
+
+/**
+ * Normalize cover URL protocol:
+ * - Resolves protocol-relative `//y.gtimg.cn/...` to `https://y.gtimg.cn/...`
+ * - Upgrades remote `http://` (excluding `127.0.0.1` / `localhost` / `asset.localhost`) to `https://`
+ *   so cache keys never split across HTTP/HTTPS and WebView2 mixed-content/custom-protocol never breaks.
+ */
+export function normalizeCoverUrl(coverUrl?: string | null): string {
+  if (typeof coverUrl !== 'string') return '';
+  const trimmed = coverUrl.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('//')) {
+    return `https:${trimmed}`;
+  }
+  if (/^http:\/\//i.test(trimmed) && !LOCAL_HTTP_HOST_RE.test(trimmed)) {
+    return `https://${trimmed.slice(7)}`;
+  }
+  return trimmed;
+}
+
+/**
+ * Normalize cover protocol AND optionally upgrade tiny CDN thumbnails
+ * (QQ `T002R{N}x{N}M000` and NetEase `126.net?...param={N}y{N}`) up to `targetSize`.
+ */
+export function normalizeAndUpgradeCoverUrl(
+  coverUrl?: string | null,
+  targetSize: 300 | 500 | 800 | number = 500
+): string {
+  const normalized = normalizeCoverUrl(coverUrl);
+  if (!normalized || isInlineOrLocalCoverUrl(normalized)) {
+    return normalized;
+  }
+
+  const cleanTarget =
+    Number.isFinite(targetSize) && targetSize > 0
+      ? Math.round(targetSize)
+      : 500;
+
+  const qqMatch = QQ_ALBUM_COVER_SIZE_RE.exec(normalized);
+  if (qqMatch) {
+    const currentW = parseInt(qqMatch[1], 10);
+    const qqTier = cleanTarget >= 800 ? 800 : cleanTarget >= 500 ? 500 : 300;
+    if (Number.isFinite(currentW) && currentW < qqTier) {
+      return normalized.replace(
+        QQ_ALBUM_COVER_SIZE_RE,
+        `T002R${qqTier}x${qqTier}M000`
+      );
+    }
+    return normalized;
+  }
+
+  if (NETEASE_CDN_HOST_RE.test(normalized)) {
+    const paramMatch = NETEASE_PARAM_SIZE_RE.exec(normalized);
+    if (paramMatch) {
+      const currentW = parseInt(paramMatch[2], 10);
+      const currentH = parseInt(paramMatch[3], 10);
+      if (
+        (Number.isFinite(currentW) && currentW < cleanTarget) ||
+        (Number.isFinite(currentH) && currentH < cleanTarget)
+      ) {
+        return normalized.replace(
+          NETEASE_PARAM_SIZE_RE,
+          `$1param=${cleanTarget}y${cleanTarget}`
+        );
+      }
+      return normalized;
+    }
+    const sep = normalized.includes('?') ? '&' : '?';
+    return `${normalized}${sep}param=${cleanTarget}y${cleanTarget}`;
+  }
+
+  return normalized;
+}
+
+function stripNeteaseSizeParam(url: string): string {
+  if (!NETEASE_CDN_HOST_RE.test(url)) return url;
+  return url
+    .replace(/\?param=\d+y\d+&/i, '?')
+    .replace(/[?&]param=\d+y\d+(?=#|$)/i, '');
+}
+
+/**
+ * Build a deduplicated high-to-low resolution fallback chain for resilient cover decoding:
+ * - QQ Music CDN: `R800x800 -> R500x500 -> R300x300` (+ original if distinct, e.g. `R150x150`)
+ *   so legacy albums without 800/500 assets on CDN seamlessly degrade instead of failing 404.
+ * - NetEase CDN: `800y800 -> 500y500 -> 300y300 -> unparameterized raw origin`.
+ */
+export function buildCoverFallbackChain(coverUrl?: string | null): string[] {
+  const normalized = normalizeCoverUrl(coverUrl);
+  if (!normalized) return [];
+  if (isInlineOrLocalCoverUrl(normalized)) return [normalized];
+
+  const chain: string[] = [];
+  const pushUnique = (candidate: string) => {
+    if (candidate && !chain.includes(candidate)) {
+      chain.push(candidate);
+    }
+  };
+
+  if (QQ_ALBUM_COVER_SIZE_RE.test(normalized)) {
+    for (const tier of [800, 500, 300] as const) {
+      pushUnique(
+        normalized.replace(QQ_ALBUM_COVER_SIZE_RE, `T002R${tier}x${tier}M000`)
+      );
+    }
+    pushUnique(normalized);
+    return chain;
+  }
+
+  if (NETEASE_CDN_HOST_RE.test(normalized)) {
+    const rawOrigin = stripNeteaseSizeParam(normalized);
+    for (const tier of [800, 500, 300] as const) {
+      const sep = rawOrigin.includes('?') ? '&' : '?';
+      pushUnique(`${rawOrigin}${sep}param=${tier}y${tier}`);
+    }
+    pushUnique(normalized);
+    pushUnique(rawOrigin);
+    return chain;
+  }
+
+  return [normalized];
 }
 
 function readLruArtwork(key: string): LoadedArtwork | null {
@@ -79,135 +238,12 @@ export function getCachedPaletteSync(
   return getCachedArtworkSync(coverUrl)?.palette ?? null;
 }
 
-function clampByte(n: number): number {
-  return Math.max(0, Math.min(255, Math.round(n)));
-}
-
-export function rgbToHex([r, g, b]: RGB): string {
-  return (
-    '#' +
-    [r, g, b]
-      .map((v) => clampByte(v).toString(16).padStart(2, '0'))
-      .join('')
-  );
-}
-
-export function hexToRgb(hex: string): RGB | null {
-  const clean = hex.trim().replace(/^#/, '');
-  if (clean.length === 3) {
-    const r = parseInt(clean[0] + clean[0], 16);
-    const g = parseInt(clean[1] + clean[1], 16);
-    const b = parseInt(clean[2] + clean[2], 16);
-    return Number.isNaN(r) ? null : [r, g, b];
-  }
-  if (clean.length === 6) {
-    const r = parseInt(clean.slice(0, 2), 16);
-    const g = parseInt(clean.slice(2, 4), 16);
-    const b = parseInt(clean.slice(4, 6), 16);
-    return Number.isNaN(r) ? null : [r, g, b];
-  }
-  return null;
-}
-
-export function rgbToHsl([r, g, b]: RGB): [number, number, number] {
-  const rn = r / 255;
-  const gn = g / 255;
-  const bn = b / 255;
-  const max = Math.max(rn, gn, bn);
-  const min = Math.min(rn, gn, bn);
-  const l = (max + min) / 2;
-  if (max === min) return [0, 0, l];
-  const d = max - min;
-  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-  let h = 0;
-  if (max === rn) h = (gn - bn) / d + (gn < bn ? 6 : 0);
-  else if (max === gn) h = (bn - rn) / d + 2;
-  else h = (rn - gn) / d + 4;
-  return [h / 6, s, l];
-}
-
-export function hslToRgb([h, s, l]: [number, number, number]): RGB {
-  const hue = ((h % 1) + 1) % 1;
-  if (s === 0) {
-    const v = clampByte(l * 255);
-    return [v, v, v];
-  }
-  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
-  const p = 2 * l - q;
-  const hue2rgb = (t: number) => {
-    let tt = t;
-    if (tt < 0) tt += 1;
-    if (tt > 1) tt -= 1;
-    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
-    if (tt < 1 / 2) return q;
-    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
-    return p;
-  };
-  return [
-    clampByte(hue2rgb(hue + 1 / 3) * 255),
-    clampByte(hue2rgb(hue) * 255),
-    clampByte(hue2rgb(hue - 1 / 3) * 255),
-  ];
-}
-
-function colorDistSq(a: RGB, b: RGB): number {
-  const dr = a[0] - b[0];
-  const dg = a[1] - b[1];
-  const db = a[2] - b[2];
-  return dr * dr + dg * dg + db * db;
-}
-
-export function buildPaletteFromAccent(accentHex?: string): Palette4 {
-  const baseRgb = (accentHex && hexToRgb(accentHex)) || DEFAULT_DARK_PALETTE[1];
-  const [h, s, l] = rgbToHsl(baseRgb);
-  const sat = Math.max(0.28, Math.min(0.76, s || 0.48));
-  const deep = hslToRgb([
-    (h - 0.06 + 1) % 1,
-    sat * 0.82,
-    Math.max(0.16, Math.min(0.28, l * 0.52)),
-  ]);
-  const primary = hslToRgb([
-    h,
-    Math.min(0.84, sat * 1.05),
-    Math.max(0.44, Math.min(0.64, l || 0.54)),
-  ]);
-  const analog = hslToRgb([
-    (h + 0.1) % 1,
-    Math.min(0.78, sat * 0.94),
-    Math.max(0.46, Math.min(0.66, l + 0.05)),
-  ]);
-  const highlight = hslToRgb([
-    (h - 0.04 + 1) % 1,
-    Math.min(0.82, sat * 0.86),
-    0.72,
-  ]);
-  return [deep, primary, analog, highlight];
-}
-
-function harmonizePalette(raw: Palette4): Palette4 {
-  const adjusted = raw.map((rgb, idx) => {
-    const [h, s, l] = rgbToHsl(rgb);
-    const minSat = idx === 0 ? 0.2 : 0.3;
-    const maxSat = 0.82;
-    const targetS = Math.max(
-      minSat,
-      Math.min(maxSat, s < 0.1 ? s + 0.14 : s * 1.08)
-    );
-    let targetL = l;
-    if (idx === 0) targetL = Math.max(0.14, Math.min(0.32, l));
-    else if (idx === 3) targetL = Math.max(0.54, Math.min(0.76, l));
-    else targetL = Math.max(0.34, Math.min(0.64, l));
-    return hslToRgb([h, targetS, targetL]);
-  });
-  return adjusted as Palette4;
-}
-
-function extractPaletteFromCanvas(
+export function extractPaletteFromCanvas(
   canvas: HTMLCanvasElement,
   fallbackAccent?: string
 ): Palette4 {
   try {
-    const sampleSize = 40;
+    const sampleSize = 48;
     const sampleCanvas = document.createElement('canvas');
     sampleCanvas.width = sampleSize;
     sampleCanvas.height = sampleSize;
@@ -219,52 +255,115 @@ function extractPaletteFromCanvas(
 
     const buckets = new Map<
       number,
-      { r: number; g: number; b: number; count: number; score: number }
+      {
+        r: number;
+        g: number;
+        b: number;
+        weightSum: number;
+        score: number;
+        satSum: number;
+      }
     >();
 
-    for (let i = 0; i < data.length; i += 4) {
-      if (data[i + 3] < 180) continue;
-      const r = data[i];
-      const g = data[i + 1];
-      const b = data[i + 2];
-      const max = Math.max(r, g, b);
-      const min = Math.min(r, g, b);
-      const luma = (r * 0.299 + g * 0.587 + b * 0.114) / 255;
-      const sat = max === 0 ? 0 : (max - min) / max;
+    let totalWeight = 0;
+    let chromaticWeight = 0;
+    let weightedSatSum = 0;
+    let weightedLumaSum = 0;
+    let weightedWarmBiasSum = 0;
 
-      if (luma < 0.05 || luma > 0.96) continue;
+    for (let y = 0; y < sampleSize; y++) {
+      const dy = ((y + 0.5) / sampleSize) * 2 - 1;
+      for (let x = 0; x < sampleSize; x++) {
+        const idx = (y * sampleSize + x) * 4;
+        if (data[idx + 3] < 180) continue;
 
-      const key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
-      const weight = 1 + sat * 2.5 + (1 - Math.abs(luma - 0.48)) * 0.85;
-      const bucket = buckets.get(key);
-      if (bucket) {
-        bucket.r += r;
-        bucket.g += g;
-        bucket.b += b;
-        bucket.count += 1;
-        bucket.score += weight;
-      } else {
-        buckets.set(key, { r, g, b, count: 1, score: weight });
+        const r = data[idx];
+        const g = data[idx + 1];
+        const b = data[idx + 2];
+        const max = Math.max(r, g, b);
+        const min = Math.min(r, g, b);
+        const luma = (r * 0.299 + g * 0.587 + b * 0.114) / 255;
+        const sat = max === 0 ? 0 : (max - min) / max;
+
+        // Center-weighted Gaussian spatial prior so focal subject dominates over outer margins
+        const dx = ((x + 0.5) / sampleSize) * 2 - 1;
+        const radialSq = dx * dx + dy * dy;
+        const centerWeight = 0.5 + 1.0 * Math.exp(-radialSq * 1.65);
+
+        totalWeight += centerWeight;
+        weightedSatSum += sat * centerWeight;
+        weightedLumaSum += luma * centerWeight;
+        weightedWarmBiasSum += (r - b) * centerWeight;
+        if (sat > 0.15 && luma > 0.08 && luma < 0.94) {
+          chromaticWeight += centerWeight;
+        }
+
+        if (luma < 0.05 || luma > 0.96) continue;
+
+        // Quantize to 5-bit per channel for cleaner hue fidelity on subtle tones
+        const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+        const chromaBoost = sat > 0.12 ? sat * 2.4 : sat * 0.45;
+        const lumaBalance = (1 - Math.abs(luma - 0.48)) * 0.85;
+        const score = centerWeight * (1 + chromaBoost + lumaBalance);
+
+        const bucket = buckets.get(key);
+        if (bucket) {
+          bucket.r += r * centerWeight;
+          bucket.g += g * centerWeight;
+          bucket.b += b * centerWeight;
+          bucket.weightSum += centerWeight;
+          bucket.score += score;
+          bucket.satSum += sat * centerWeight;
+        } else {
+          buckets.set(key, {
+            r: r * centerWeight,
+            g: g * centerWeight,
+            b: b * centerWeight,
+            weightSum: centerWeight,
+            score,
+            satSum: sat * centerWeight,
+          });
+        }
       }
     }
+
+    if (totalWeight <= 0) {
+      return buildPaletteFromAccent(fallbackAccent);
+    }
+
+    const avgSat = weightedSatSum / totalWeight;
+    const avgLuma = weightedLumaSum / totalWeight;
+    const avgWarmBias = weightedWarmBiasSum / totalWeight;
+    const chromaticRatio = chromaticWeight / totalWeight;
 
     const candidates = Array.from(buckets.values())
       .map((b) => ({
         rgb: [
-          Math.round(b.r / b.count),
-          Math.round(b.g / b.count),
-          Math.round(b.b / b.count),
+          Math.round(b.r / b.weightSum),
+          Math.round(b.g / b.weightSum),
+          Math.round(b.b / b.weightSum),
         ] as RGB,
         score: b.score,
+        sat: b.satSum / b.weightSum,
       }))
       .sort((a, b) => b.score - a.score);
 
     if (candidates.length === 0) {
-      return buildPaletteFromAccent(fallbackAccent);
+      return buildMonochromePalette(avgLuma, avgWarmBias);
     }
 
+    const peakSat = candidates
+      .slice(0, Math.min(8, candidates.length))
+      .reduce((acc, item) => Math.max(acc, item.sat), 0);
+
+    // True monochrome / silver / charcoal cover -> editorial neutral palette without yellow/green drift
+    if (chromaticRatio < 0.08 && avgSat < 0.09 && peakSat < 0.14) {
+      return buildMonochromePalette(avgLuma, avgWarmBias);
+    }
+
+    const isLowChromaImage = chromaticRatio < 0.16 && avgSat < 0.14;
     const picked: RGB[] = [candidates[0].rgb];
-    const minSeparation = 3200;
+    const minSeparation = isLowChromaImage ? 1800 : 3200;
 
     for (const c of candidates) {
       if (picked.length >= 4) break;
@@ -273,7 +372,9 @@ function extractPaletteFromCanvas(
       }
     }
 
-    const derived = buildPaletteFromAccent(rgbToHex(picked[0]));
+    const derived = isLowChromaImage
+      ? buildMonochromePalette(avgLuma, avgWarmBias)
+      : buildPaletteFromAccent(rgbToHex(picked[0]));
     while (picked.length < 4) {
       picked.push(derived[picked.length]);
     }
@@ -284,10 +385,80 @@ function extractPaletteFromCanvas(
       return la - lb;
     });
 
-    return harmonizePalette(picked as Palette4);
+    return harmonizePalette(picked as Palette4, isLowChromaImage);
   } catch {
     return buildPaletteFromAccent(fallbackAccent);
   }
+}
+
+const SOURCE_PALETTE_CACHE_LIMIT = 32;
+const extractedSourcePaletteCache = new Map<string, Palette4>();
+const inFlightSourcePalettes = new Map<string, Promise<Palette4>>();
+
+function readLruSourcePalette(key: string): Palette4 | null {
+  const hit = extractedSourcePaletteCache.get(key);
+  if (!hit) return null;
+  extractedSourcePaletteCache.delete(key);
+  extractedSourcePaletteCache.set(key, hit);
+  return hit;
+}
+
+function writeLruSourcePalette(key: string, palette: Palette4): void {
+  if (!key) return;
+  if (extractedSourcePaletteCache.has(key)) {
+    extractedSourcePaletteCache.delete(key);
+  }
+  extractedSourcePaletteCache.set(key, palette);
+  while (extractedSourcePaletteCache.size > SOURCE_PALETTE_CACHE_LIMIT) {
+    const oldest = extractedSourcePaletteCache.keys().next().value;
+    if (oldest === undefined) break;
+    extractedSourcePaletteCache.delete(oldest);
+  }
+}
+
+/**
+ * Extract a 4-color harmonious palette from any local/inline/remote image source
+ * (e.g. wallpaper dataUrl / blobUrl / cover URL).
+ * Deduplicates concurrent in-flight decodes and maintains a true LRU cache by `cacheKey` (or normalized `src`).
+ */
+export async function extractPaletteFromImageSource(
+  src: string,
+  cacheKey?: string,
+  fallbackAccent?: string
+): Promise<Palette4> {
+  const rawTrimmed = typeof src === 'string' ? src.trim() : '';
+  if (!rawTrimmed) return buildPaletteFromAccent(fallbackAccent);
+
+  const normalizedSrc = isInlineOrLocalCoverUrl(rawTrimmed)
+    ? rawTrimmed
+    : normalizeCoverUrl(rawTrimmed);
+  const key = (cacheKey?.trim() || normalizedSrc).trim();
+  const hit = readLruSourcePalette(key);
+  if (hit) return hit;
+
+  const existingTask = inFlightSourcePalettes.get(key);
+  if (existingTask) return existingTask;
+
+  const task: Promise<Palette4> = Promise.resolve()
+    .then(async () => {
+      const isLocal = isInlineOrLocalCoverUrl(normalizedSrc);
+      const canvas = await decodeImageToCanvas(
+        normalizedSrc,
+        isLocal ? undefined : 'anonymous'
+      );
+      const palette = extractPaletteFromCanvas(canvas, fallbackAccent);
+      writeLruSourcePalette(key, palette);
+      return palette;
+    })
+    .catch(() => buildPaletteFromAccent(fallbackAccent))
+    .finally(() => {
+      if (inFlightSourcePalettes.get(key) === task) {
+        inFlightSourcePalettes.delete(key);
+      }
+    });
+
+  inFlightSourcePalettes.set(key, task);
+  return task;
 }
 
 /**
@@ -321,7 +492,10 @@ export function createFallbackArtworkCanvas(
   return canvas;
 }
 
-function decodeImageToCanvas(src: string, crossOrigin?: string): Promise<HTMLCanvasElement> {
+function decodeImageToCanvas(
+  src: string,
+  crossOrigin?: string
+): Promise<HTMLCanvasElement> {
   return new Promise<HTMLCanvasElement>((resolve, reject) => {
     const img = new Image();
     if (crossOrigin) {
@@ -407,6 +581,31 @@ function buildFallbackArtwork(
   };
 }
 
+async function decodeSingleCandidateCanvas(
+  candidateUrl: string
+): Promise<HTMLCanvasElement> {
+  if (isInlineOrLocalCoverUrl(candidateUrl)) {
+    return decodeImageToCanvas(candidateUrl);
+  }
+  if (isTauriRuntime()) {
+    try {
+      const dataUrl = await invoke<string>('artwork_fetch_data_url', {
+        url: candidateUrl,
+      });
+      return await decodeImageToCanvas(dataUrl);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      // When Rust confirmed an upstream HTTP 404/403 (e.g. missing 800x800 on legacy album),
+      // skip redundant WebView2 re-request for the same dead size and step down the fallback chain immediately.
+      if (/\bHTTP\s+40[34]\b/i.test(msg)) {
+        throw err;
+      }
+      return decodeImageToCanvas(candidateUrl, 'anonymous');
+    }
+  }
+  return decodeImageToCanvas(candidateUrl, 'anonymous');
+}
+
 async function fetchArtworkCanvasUncached(
   coverUrl: string,
   fallbackAccent?: string
@@ -419,46 +618,30 @@ async function fetchArtworkCanvasUncached(
     };
   }
 
-  const isInlineOrLocal =
-    trimmed.startsWith('data:') ||
-    trimmed.startsWith('blob:') ||
-    trimmed.startsWith('/');
-
-  try {
-    let canvas: HTMLCanvasElement;
-    if (isInlineOrLocal) {
-      canvas = await decodeImageToCanvas(trimmed);
-    } else if (isTauriRuntime()) {
-      // Fetch through Tauri Rust backend first to guarantee zero CORS failures on QQ Music CDN
-      try {
-        const dataUrl = await invoke<string>('artwork_fetch_data_url', {
-          url: trimmed,
-        });
-        canvas = await decodeImageToCanvas(dataUrl);
-      } catch {
-        canvas = await decodeImageToCanvas(trimmed, 'anonymous');
-      }
-    } else {
-      canvas = await decodeImageToCanvas(trimmed, 'anonymous');
+  const candidates = buildCoverFallbackChain(trimmed);
+  for (const candidateUrl of candidates) {
+    try {
+      const canvas = await decodeSingleCandidateCanvas(candidateUrl);
+      const palette = extractPaletteFromCanvas(canvas, fallbackAccent);
+      return {
+        artwork: {
+          url: candidateUrl,
+          canvas,
+          width: canvas.width,
+          height: canvas.height,
+          palette,
+        },
+        isFallback: false,
+      };
+    } catch {
+      // Advance to the next resolution tier in the fallback chain (800 -> 500 -> 300 -> raw)
     }
-
-    const palette = extractPaletteFromCanvas(canvas, fallbackAccent);
-    return {
-      artwork: {
-        url: trimmed,
-        canvas,
-        width: canvas.width,
-        height: canvas.height,
-        palette,
-      },
-      isFallback: false,
-    };
-  } catch {
-    return {
-      artwork: buildFallbackArtwork(trimmed, fallbackAccent),
-      isFallback: true,
-    };
   }
+
+  return {
+    artwork: buildFallbackArtwork(trimmed, fallbackAccent),
+    isFallback: true,
+  };
 }
 
 /**
@@ -487,6 +670,9 @@ export function loadArtworkTextureSource(
       .then((result) => {
         if (!result.isFallback) {
           writeLruArtwork(key, result.artwork);
+          if (result.artwork.url && result.artwork.url !== key) {
+            writeLruArtwork(result.artwork.url, result.artwork);
+          }
         }
         return result;
       })

@@ -6,10 +6,11 @@
 //! - Encrypted authorized streams (`.mflac` / `.mgg`) are decrypted purely in memory on the fly
 //!   at exact HTTP byte offsets without ever writing decrypted audio files to disk.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, RwLock};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -27,6 +28,7 @@ use futures_util::StreamExt;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
 use tower_http::cors::{Any, CorsLayer};
@@ -38,8 +40,13 @@ use crate::qq::qmc::QmcDecryptor;
 const FALLBACK_CDN_DOMAIN: &str = "https://isure.stream.qqmusic.qq.com/";
 const MAX_PROXY_ENTRIES: usize = 128;
 const PROXY_ENTRY_TTL: Duration = Duration::from_secs(6 * 3600);
+const MAX_LOCAL_AUDIO_ENTRIES: usize = 2048;
+const LOCAL_AUDIO_TTL: Duration = Duration::from_secs(24 * 3600);
+const LOCAL_STREAM_CHUNK_SIZE: usize = 64 * 1024;
 const PROBE_RANGE_HEADER: &str = "bytes=0-63";
 const PROBE_TIMEOUT_SECS: u64 = 6;
+const MAX_ACTIVE_STREAMS_PER_TOKEN: usize = 3;
+const STREAM_BRIDGE_CHANNEL_CAP: usize = 4;
 
 /// Serializable playback URL result aligned with frontend `src/types/music.ts`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1626,11 +1633,69 @@ struct ProxyEntry {
     created_at: Instant,
 }
 
+#[derive(Clone)]
+struct LocalAudioEntry {
+    path: PathBuf,
+    content_type: String,
+    created_at: Instant,
+}
+
+type ActiveStreamQueue = VecDeque<(u64, tokio::sync::watch::Sender<bool>)>;
+
 struct ProxyInner {
     port: AtomicU16,
     start_lock: AsyncMutex<()>,
     http: reqwest::Client,
     entries: RwLock<HashMap<String, ProxyEntry>>,
+    local_entries: RwLock<HashMap<String, LocalAudioEntry>>,
+    active_streams: Mutex<HashMap<String, ActiveStreamQueue>>,
+    stream_seq: AtomicU64,
+}
+
+struct ActiveStreamGuard {
+    state: Arc<ProxyInner>,
+    token: String,
+    stream_id: u64,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.active_streams.lock() {
+            if let Some(queue) = map.get_mut(&self.token) {
+                queue.retain(|(id, _)| *id != self.stream_id);
+                if queue.is_empty() {
+                    map.remove(&self.token);
+                }
+            }
+        }
+    }
+}
+
+fn register_active_token_stream(
+    state: &Arc<ProxyInner>,
+    token: &str,
+) -> (ActiveStreamGuard, tokio::sync::watch::Receiver<bool>) {
+    let stream_id = state.stream_seq.fetch_add(1, Ordering::Relaxed);
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+    if let Ok(mut map) = state.active_streams.lock() {
+        let queue = map.entry(token.to_string()).or_default();
+        while queue.len() >= MAX_ACTIVE_STREAMS_PER_TOKEN {
+            if let Some((_, oldest_tx)) = queue.pop_front() {
+                let _ = oldest_tx.send(true);
+            }
+        }
+        queue.push_back((stream_id, cancel_tx));
+    }
+
+    (
+        ActiveStreamGuard {
+            state: state.clone(),
+            token: token.to_string(),
+            stream_id,
+        },
+        cancel_rx,
+    )
 }
 
 /// Local async HTTP Range audio proxy bound to `127.0.0.1:0` with full CORS headers.
@@ -1674,6 +1739,9 @@ impl LocalStreamProxy {
                 start_lock: AsyncMutex::new(()),
                 http,
                 entries: RwLock::new(HashMap::new()),
+                local_entries: RwLock::new(HashMap::new()),
+                active_streams: Mutex::new(HashMap::new()),
+                stream_seq: AtomicU64::new(1),
             }),
         }
     }
@@ -1758,11 +1826,118 @@ impl LocalStreamProxy {
         }
     }
 
-    /// Removes a previously registered token from the proxy table.
+    /// Removes a previously registered token from the proxy table and cancels any in-flight streams.
     pub fn unregister_track(&self, token: &str) {
         if let Ok(mut map) = self.inner.entries.write() {
             map.remove(token);
         }
+        if let Ok(mut active) = self.inner.active_streams.lock() {
+            if let Some(queue) = active.remove(token) {
+                for (_, tx) in queue {
+                    let _ = tx.send(true);
+                }
+            }
+        }
+    }
+
+    /// Registers an explicitly approved local audio file in the in-memory whitelist token table
+    /// and returns `(token, "http://127.0.0.1:{port}/local-audio/{token}")`.
+    ///
+    /// Only tokens registered through this method can be accessed via `/local-audio/{token}`;
+    /// arbitrary filesystem paths are never accepted over HTTP.
+    pub fn register_local_file(
+        &self,
+        path: PathBuf,
+        content_type: Option<&str>,
+    ) -> Result<(String, String), String> {
+        let canonical = std::fs::canonicalize(&path)
+            .map_err(|e| format!("无法访问本地音频文件 ({}): {e}", path.display()))?;
+        if !canonical.is_file() {
+            return Err("本地试听目标不是有效文件".to_string());
+        }
+
+        let ct = content_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| infer_local_audio_content_type(&canonical).to_string());
+
+        let mut map = self
+            .inner
+            .local_entries
+            .write()
+            .map_err(|_| "本地音频白名单锁状态异常".to_string())?;
+        prune_local_entries(&mut map);
+
+        // Reuse existing valid token for the exact same canonical path to prevent churn.
+        if let Some((existing_token, existing_entry)) =
+            map.iter_mut().find(|(_, e)| e.path == canonical)
+        {
+            existing_entry.created_at = Instant::now();
+            existing_entry.content_type = ct;
+            let tok = existing_token.clone();
+            return Ok((
+                tok.clone(),
+                format!("http://127.0.0.1:{}/local-audio/{}", self.port(), tok),
+            ));
+        }
+
+        let token = generate_stream_token();
+        map.insert(
+            token.clone(),
+            LocalAudioEntry {
+                path: canonical,
+                content_type: ct,
+                created_at: Instant::now(),
+            },
+        );
+        Ok((
+            token.clone(),
+            format!("http://127.0.0.1:{}/local-audio/{}", self.port(), token),
+        ))
+    }
+
+    /// Removes a registered local audio token from the whitelist.
+    pub fn unregister_local_file(&self, token: &str) {
+        if let Ok(mut map) = self.inner.local_entries.write() {
+            map.remove(token);
+        }
+    }
+
+    /// Ensures the local proxy is running, registers an approved local audio file on the
+    /// currently alive random port, and returns `(token, PlayUrlResult)` for cross-restart
+    /// resilient playback.
+    pub async fn resolve_local_file_play_url(
+        &self,
+        path: PathBuf,
+    ) -> Result<(String, PlayUrlResult), String> {
+        self.ensure_started().await?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "AUDIO".to_string());
+        let (token, url) = self.register_local_file(path, None)?;
+        let quality = match ext.as_str() {
+            "FLAC" | "WAV" | "APE" | "ALAC" => "sq",
+            "MP3" | "M4A" | "OGG" | "OPUS" | "AAC" => "hq",
+            _ => "sq",
+        };
+        Ok((
+            token,
+            PlayUrlResult {
+                url,
+                quality: quality.to_string(),
+                format: format!("本地 {ext}"),
+                is_preview: false,
+            },
+        ))
+    }
+
+    /// Looks up the canonical file path for an active local token (if registered in this session).
+    pub fn lookup_local_path(&self, token: &str) -> Option<PathBuf> {
+        lookup_local_entry(&self.inner, token).map(|e| e.path)
     }
 }
 
@@ -1788,6 +1963,10 @@ fn build_proxy_router(state: Arc<ProxyInner>) -> Router {
 
     Router::new()
         .route("/stream/{token}", get(handle_stream_get).head(handle_stream_head))
+        .route(
+            "/local-audio/{token}",
+            get(handle_local_audio_get).head(handle_local_audio_head),
+        )
         .with_state(state)
         .layer(cors)
 }
@@ -1825,7 +2004,297 @@ fn lookup_track(state: &ProxyInner, token: &str) -> Option<ResolvedTrack> {
         .and_then(|map| map.get(token).map(|e| e.track.clone()))
 }
 
-fn build_upstream_headers(track: &ResolvedTrack, client_headers: &HeaderMap) -> HeaderMap {
+fn infer_local_audio_content_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp3") => "audio/mpeg",
+        Some("flac") => "audio/flac",
+        Some("ogg") => "audio/ogg",
+        Some("opus") => "audio/opus",
+        Some("wav") => "audio/wav",
+        Some("m4a") | Some("mp4") | Some("aac") => "audio/mp4",
+        Some("wma") => "audio/x-ms-wma",
+        Some("ape") => "audio/x-ape",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+fn prune_local_entries(map: &mut HashMap<String, LocalAudioEntry>) {
+    let now = Instant::now();
+    map.retain(|_, entry| now.saturating_duration_since(entry.created_at) < LOCAL_AUDIO_TTL);
+
+    while map.len() >= MAX_LOCAL_AUDIO_ENTRIES {
+        let oldest_key = map
+            .iter()
+            .min_by_key(|(_, v)| v.created_at)
+            .map(|(k, _)| k.clone());
+        match oldest_key {
+            Some(k) => {
+                map.remove(&k);
+            }
+            None => break,
+        }
+    }
+}
+
+fn lookup_local_entry(state: &ProxyInner, token: &str) -> Option<LocalAudioEntry> {
+    // Reject tokens containing path separators or invalid characters early.
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let now = Instant::now();
+    state.local_entries.read().ok().and_then(|map| {
+        map.get(token).and_then(|entry| {
+            if now.saturating_duration_since(entry.created_at) < LOCAL_AUDIO_TTL {
+                Some(entry.clone())
+            } else {
+                None
+            }
+        })
+    })
+}
+
+/// Parses single RFC 7233 byte range (`bytes=<start>-<end>`, `bytes=<start>-`, `bytes=-<suffix>`).
+fn parse_local_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let trimmed = header.trim();
+    let rest = trimmed
+        .strip_prefix("bytes=")
+        .or_else(|| trimmed.strip_prefix("BYTES="))?
+        .trim();
+    let first_spec = rest.split(',').next()?.trim();
+    if let Some(suffix_str) = first_spec.strip_prefix('-') {
+        let suffix: u64 = suffix_str.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let (start_str, end_str) = first_spec.split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_str.trim().is_empty() {
+        total - 1
+    } else {
+        end_str.trim().parse::<u64>().ok()?.min(total - 1)
+    };
+    if start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
+async fn handle_local_audio_head(
+    State(state): State<Arc<ProxyInner>>,
+    Path(token): Path<String>,
+) -> Response {
+    let Some(entry) = lookup_local_entry(&state, &token) else {
+        return (StatusCode::NOT_FOUND, "local audio token not found").into_response();
+    };
+    let Ok(meta) = tokio::fs::metadata(&entry.path).await else {
+        return (StatusCode::NOT_FOUND, "local audio file unavailable").into_response();
+    };
+    let total = meta.len();
+
+    let mut headers = HeaderMap::new();
+    if let Ok(ct) = HeaderValue::from_str(&entry.content_type) {
+        headers.insert(CONTENT_TYPE, ct);
+    }
+    if let Ok(cl) = HeaderValue::from_str(&total.to_string()) {
+        headers.insert(CONTENT_LENGTH, cl);
+    }
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (StatusCode::OK, headers, Body::empty()).into_response()
+}
+
+async fn handle_local_audio_get(
+    State(state): State<Arc<ProxyInner>>,
+    Path(token): Path<String>,
+    req_headers: HeaderMap,
+) -> Response {
+    let Some(entry) = lookup_local_entry(&state, &token) else {
+        return (StatusCode::NOT_FOUND, "local audio token not found").into_response();
+    };
+
+    let mut file = match tokio::fs::File::open(&entry.path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return (StatusCode::NOT_FOUND, "local audio file unavailable").into_response();
+        }
+    };
+    let total = match file.metadata().await {
+        Ok(m) if m.is_file() => m.len(),
+        _ => {
+            return (StatusCode::NOT_FOUND, "local audio file unavailable").into_response();
+        }
+    };
+
+    let (status, start, remaining) = if let Some(range_val) =
+        req_headers.get(RANGE).and_then(|v| v.to_str().ok())
+    {
+        match parse_local_byte_range(range_val, total) {
+            Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e - s + 1),
+            None => {
+                let mut h = HeaderMap::new();
+                if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                    h.insert(CONTENT_RANGE, cr);
+                }
+                h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                return (StatusCode::RANGE_NOT_SATISFIABLE, h, Body::empty()).into_response();
+            }
+        }
+    } else {
+        (StatusCode::OK, 0, total)
+    };
+
+    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "seek failed").into_response();
+    }
+
+    let mut headers = HeaderMap::new();
+    if let Ok(ct) = HeaderValue::from_str(&entry.content_type) {
+        headers.insert(CONTENT_TYPE, ct);
+    }
+    if let Ok(cl) = HeaderValue::from_str(&remaining.to_string()) {
+        headers.insert(CONTENT_LENGTH, cl);
+    }
+    if status == StatusCode::PARTIAL_CONTENT && remaining > 0 {
+        let end = start + remaining - 1;
+        if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+            headers.insert(CONTENT_RANGE, cr);
+        }
+    }
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+    let stream = futures_util::stream::unfold((file, remaining), |(mut f, rem)| async move {
+        if rem == 0 {
+            return None;
+        }
+        let to_read = (rem as usize).min(LOCAL_STREAM_CHUNK_SIZE);
+        let mut buf = vec![0u8; to_read];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), (f, rem - n as u64)))
+            }
+            Err(err) => Some((Err(err), (f, 0))),
+        }
+    });
+
+    (status, headers, Body::from_stream(stream)).into_response()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClientRangeValidation {
+    Absent,
+    Normalized(HeaderValue, String),
+    Invalid,
+}
+
+/// Validates and normalizes an incoming RFC 9110 `Range` header before forwarding upstream:
+/// - Rejects inverted (`bytes=500-200`), zero-suffix (`bytes=-0`), non-byte, or malformed ranges
+///   immediately with local `416 Range Not Satisfiable`;
+/// - Coalesces multi-part ranges (`bytes=0-63, 1000-2000`) down to their first byte range
+///   so upstream never responds with `multipart/byteranges` that would corrupt QMC2 stream offsets.
+fn validate_and_normalize_client_range(req_headers: &HeaderMap) -> ClientRangeValidation {
+    let Some(raw_val) = req_headers.get(RANGE) else {
+        return ClientRangeValidation::Absent;
+    };
+    let Ok(raw_str) = raw_val.to_str() else {
+        return ClientRangeValidation::Invalid;
+    };
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return ClientRangeValidation::Absent;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("bytes=")
+        .or_else(|| trimmed.strip_prefix("BYTES="))
+    else {
+        return ClientRangeValidation::Invalid;
+    };
+    let first_spec = rest.split(',').next().unwrap_or("").trim();
+    if first_spec.is_empty() {
+        return ClientRangeValidation::Invalid;
+    }
+
+    let normalized_str = if let Some(suffix_str) = first_spec.strip_prefix('-') {
+        let Ok(suffix) = suffix_str.trim().parse::<u64>() else {
+            return ClientRangeValidation::Invalid;
+        };
+        if suffix == 0 {
+            return ClientRangeValidation::Invalid;
+        }
+        format!("bytes=-{suffix}")
+    } else {
+        let Some((start_str, end_str)) = first_spec.split_once('-') else {
+            return ClientRangeValidation::Invalid;
+        };
+        let Ok(start) = start_str.trim().parse::<u64>() else {
+            return ClientRangeValidation::Invalid;
+        };
+        let end_trimmed = end_str.trim();
+        if end_trimmed.is_empty() {
+            format!("bytes={start}-")
+        } else {
+            let Ok(end) = end_trimmed.parse::<u64>() else {
+                return ClientRangeValidation::Invalid;
+            };
+            if start > end {
+                return ClientRangeValidation::Invalid;
+            }
+            format!("bytes={start}-{end}")
+        }
+    };
+
+    match HeaderValue::from_str(&normalized_str) {
+        Ok(hv) => ClientRangeValidation::Normalized(hv, normalized_str),
+        Err(_) => ClientRangeValidation::Invalid,
+    }
+}
+
+fn local_416_response() -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response()
+}
+
+/// Rejects bogus `200 OK` / `206` upstream responses where an expired CDN node returned an
+/// HTML/JSON/XML error document or `multipart/byteranges` instead of binary audio bytes.
+fn is_rejected_upstream_stream_content_type(headers: &HeaderMap) -> bool {
+    let Some(ct) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let lower = ct.trim().to_ascii_lowercase();
+    lower.starts_with("text/")
+        || lower.starts_with("multipart/")
+        || lower.contains("application/json")
+        || lower.contains("+json")
+        || lower.contains("application/xml")
+        || lower.contains("+xml")
+        || lower.contains("application/xhtml")
+}
+
+fn build_upstream_headers(
+    track: &ResolvedTrack,
+    normalized_range: Option<&HeaderValue>,
+) -> HeaderMap {
     let mut out = HeaderMap::new();
     let ua = if track.referer.contains("163.com") || track.referer.contains("126.net") {
         WEB_USER_AGENT
@@ -1841,7 +2310,7 @@ fn build_upstream_headers(track: &ResolvedTrack, client_headers: &HeaderMap) -> 
             out.insert(COOKIE, val);
         }
     }
-    if let Some(range) = client_headers.get(RANGE) {
+    if let Some(range) = normalized_range {
         out.insert(RANGE, range.clone());
     }
     out
@@ -1856,25 +2325,38 @@ async fn handle_stream_head(
         return (StatusCode::NOT_FOUND, "stream token not found").into_response();
     };
 
+    let normalized_range = match validate_and_normalize_client_range(&req_headers) {
+        ClientRangeValidation::Absent => None,
+        ClientRangeValidation::Normalized(hv, _) => Some(hv),
+        ClientRangeValidation::Invalid => return local_416_response(),
+    };
+
     let candidate_urls = track.candidate_urls();
     let mut last_failure: Option<(StatusCode, HeaderMap)> = None;
     let mut last_error = String::new();
 
     for url in candidate_urls {
-        let upstream_headers = build_upstream_headers(&track, &req_headers);
+        let upstream_headers = build_upstream_headers(&track, normalized_range.as_ref());
         match state.http.head(url).headers(upstream_headers).send().await {
             Ok(upstream_resp) => {
                 let status = StatusCode::from_u16(upstream_resp.status().as_u16())
                     .unwrap_or(StatusCode::BAD_GATEWAY);
+                let upstream_resp_headers = upstream_resp.headers().clone();
+                if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                    let err_headers = build_error_downstream_headers(status, &upstream_resp_headers);
+                    return (status, err_headers, Body::empty()).into_response();
+                }
                 if status.is_success() {
-                    let mut resp_headers =
-                        build_downstream_headers(&track, upstream_resp.headers());
-                    if !resp_headers.contains_key(ACCEPT_RANGES) {
-                        resp_headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                    if is_rejected_upstream_stream_content_type(&upstream_resp_headers) {
+                        last_error =
+                            "upstream HEAD returned non-audio error/multipart Content-Type"
+                                .to_string();
+                        continue;
                     }
+                    let resp_headers = build_downstream_headers(&track, &upstream_resp_headers);
                     return (status, resp_headers, Body::empty()).into_response();
                 }
-                let err_headers = build_error_downstream_headers(status, upstream_resp.headers());
+                let err_headers = build_error_downstream_headers(status, &upstream_resp_headers);
                 last_failure = Some((status, err_headers));
             }
             Err(e) => {
@@ -1903,17 +2385,19 @@ async fn handle_stream_get(
         return (StatusCode::NOT_FOUND, "stream token not found").into_response();
     };
 
-    let client_range_str = req_headers
-        .get(RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let (normalized_range_hv, client_range_str) =
+        match validate_and_normalize_client_range(&req_headers) {
+            ClientRangeValidation::Absent => (None, None),
+            ClientRangeValidation::Normalized(hv, s) => (Some(hv), Some(s)),
+            ClientRangeValidation::Invalid => return local_416_response(),
+        };
 
     let candidate_urls = track.candidate_urls();
     let mut last_failure: Option<(StatusCode, HeaderMap)> = None;
     let mut last_error = String::new();
 
     for url in candidate_urls {
-        let upstream_headers = build_upstream_headers(&track, &req_headers);
+        let upstream_headers = build_upstream_headers(&track, normalized_range_hv.as_ref());
         let upstream_resp = match state.http.get(url).headers(upstream_headers).send().await {
             Ok(r) => r,
             Err(e) => {
@@ -1937,6 +2421,12 @@ async fn handle_stream_get(
             continue;
         }
 
+        if is_rejected_upstream_stream_content_type(&upstream_resp_headers) {
+            last_error =
+                "upstream GET returned non-audio error/multipart Content-Type".to_string();
+            continue;
+        }
+
         let resp_headers = build_downstream_headers(&track, &upstream_resp_headers);
 
         // Determine exact byte offset of the first byte returned by upstream.
@@ -1954,22 +2444,77 @@ async fn handle_stream_get(
 
         let decryptor = track.decryptor.clone();
         let mut current_offset = start_offset;
+        let (active_guard, mut cancel_rx) = register_active_token_stream(&state, &token);
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(STREAM_BRIDGE_CHANNEL_CAP);
 
-        let stream = upstream_resp.bytes_stream().map(move |item| {
-            item.map(|chunk| {
-                if let Some(ref dec) = decryptor {
-                    let mut buf = chunk.to_vec();
-                    dec.decrypt_in_place(current_offset, &mut buf);
-                    current_offset = current_offset.saturating_add(buf.len() as u64);
-                    Bytes::from(buf)
-                } else {
-                    current_offset = current_offset.saturating_add(chunk.len() as u64);
-                    chunk
+        // Bridge upstream TLS stream via a dedicated task watching `tx.closed()` + per-token
+        // sliding-window cancel signal so rapid Seek drops immediately release upstream sockets!
+        tokio::spawn(async move {
+            let _guard = active_guard;
+            let mut byte_stream = upstream_resp.bytes_stream();
+
+            loop {
+                let next_chunk = tokio::select! {
+                    biased;
+                    _ = tx.closed() => break,
+                    changed = cancel_rx.changed() => {
+                        if changed.is_err() || *cancel_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    item = byte_stream.next() => item,
+                };
+
+                let Some(item) = next_chunk else {
+                    break;
+                };
+
+                let mapped = match item {
+                    Ok(chunk) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let out = if let Some(ref dec) = decryptor {
+                            let mut buf = chunk.to_vec();
+                            dec.decrypt_in_place(current_offset, &mut buf);
+                            current_offset = current_offset.saturating_add(buf.len() as u64);
+                            Bytes::from(buf)
+                        } else {
+                            current_offset = current_offset.saturating_add(chunk.len() as u64);
+                            chunk
+                        };
+                        Ok(out)
+                    }
+                    Err(e) => Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        e.without_url().to_string(),
+                    )),
+                };
+
+                let is_err = mapped.is_err();
+                tokio::select! {
+                    biased;
+                    changed = cancel_rx.changed() => {
+                        if changed.is_err() || *cancel_rx.borrow() {
+                            break;
+                        }
+                    }
+                    send_res = tx.send(mapped) => {
+                        if send_res.is_err() || is_err {
+                            break;
+                        }
+                    }
                 }
-            })
+            }
         });
 
-        return (status, resp_headers, Body::from_stream(stream)).into_response();
+        let downstream = futures_util::stream::unfold(rx, |mut receiver| async move {
+            receiver.recv().await.map(|item| (item, receiver))
+        });
+
+        return (status, resp_headers, Body::from_stream(downstream)).into_response();
     }
 
     if let Some((status, headers)) = last_failure {
@@ -2647,6 +3192,93 @@ mod tests {
         assert_eq!(body.as_ref(), &audio[1000..=1999]);
     }
 
+    #[tokio::test]
+    async fn local_audio_whitelist_route_supports_range_head_and_rejects_unregistered() {
+        let dir = std::env::temp_dir().join(format!(
+            "scaiom_local_audio_test_{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("preview_sample.flac");
+        let payload: Vec<u8> = (0..12_345usize).map(|i| ((i * 17 + 9) & 0xFF) as u8).collect();
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let proxy = LocalStreamProxy::start().await.expect("start proxy");
+        let (token, url) = proxy
+            .register_local_file(file_path.clone(), None)
+            .expect("register local audio");
+        assert!(url.ends_with(&format!("/local-audio/{token}")));
+
+        let client = reqwest::Client::new();
+
+        // 1) Full GET
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("audio/flac")
+        );
+        assert_eq!(
+            resp.headers().get(ACCEPT_RANGES).and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+        // 2) Range seek middle slice
+        let resp = client
+            .get(&url)
+            .header(RANGE, "bytes=1000-4095")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            Some("bytes 1000-4095/12345")
+        );
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), &payload[1000..=4095]);
+
+        // 3) Suffix range
+        let resp = client
+            .get(&url)
+            .header(RANGE, "bytes=-500")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.bytes().await.unwrap().as_ref(),
+            &payload[payload.len() - 500..]
+        );
+
+        // 4) Out-of-range returns 416
+        let resp = client
+            .get(&url)
+            .header(RANGE, "bytes=99999-100000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // 5) HEAD returns Content-Length
+        let head = client.head(&url).send().await.unwrap();
+        assert_eq!(head.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            head.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            Some("12345")
+        );
+
+        // 6) Unregistered / traversal-like token strictly rejected with 404
+        let bad = client
+            .get(format!("{}/local-audio/deadbeef00000000", proxy.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     async fn start_mock_error_cdn_server(status: StatusCode) -> String {
         let handler = move || async move { (status, "cdn node unavailable").into_response() };
         let app = Router::new().route("/audio.mflac", get(handler).head(handler));
@@ -2904,5 +3536,147 @@ mod tests {
 
         let head_502 = client.head(&play_502.url).send().await.unwrap();
         assert_eq!(head_502.status(), reqwest::StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn proxy_guards_malformed_ranges_rejects_bogus_html_200_and_promptly_releases_aborted_upstreams() {
+        let proxy = LocalStreamProxy::start().await.expect("start proxy");
+        let client = reqwest::Client::new();
+
+        // Mock server: `/html200` returns bogus 200 text/html; `/good` echoes Range & streams audio;
+        // `/slow` holds an open body stream and signals via `Notify` as soon as its stream is dropped!
+        let dropped_notify = Arc::new(tokio::sync::Notify::new());
+        let notify_for_route = dropped_notify.clone();
+
+        struct DropNotifier(Arc<tokio::sync::Notify>);
+        impl Drop for DropNotifier {
+            fn drop(&mut self) {
+                self.0.notify_waiters();
+            }
+        }
+
+        let mock_router = Router::new()
+            .route(
+                "/html200",
+                get(|| async {
+                    let mut h = HeaderMap::new();
+                    h.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+                    (StatusCode::OK, h, "<html>expired vkey</html>").into_response()
+                }),
+            )
+            .route(
+                "/good",
+                get(|req_headers: HeaderMap| async move {
+                    let range_hdr = req_headers
+                        .get(RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let mut h = HeaderMap::new();
+                    h.insert(CONTENT_TYPE, HeaderValue::from_static("audio/flac"));
+                    if range_hdr == "bytes=0-3" {
+                        h.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-3/1024"));
+                        h.insert(CONTENT_LENGTH, HeaderValue::from_static("4"));
+                        (StatusCode::PARTIAL_CONTENT, h, Bytes::from_static(b"fLaC")).into_response()
+                    } else {
+                        (StatusCode::OK, h, Bytes::from_static(b"fLaC_FULL")).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/slow",
+                get(move || {
+                    let n = notify_for_route.clone();
+                    async move {
+                        let guard = DropNotifier(n);
+                        let s = futures_util::stream::unfold((0u8, guard), |(step, g)| async move {
+                            if step == 0 {
+                                Some((Ok::<Bytes, std::io::Error>(Bytes::from_static(b"fLaC")), (1, g)))
+                            } else {
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                                None
+                            }
+                        });
+                        let mut h = HeaderMap::new();
+                        h.insert(CONTENT_TYPE, HeaderValue::from_static("audio/flac"));
+                        (StatusCode::OK, h, Body::from_stream(s)).into_response()
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+
+        // 1. Inverted & zero-suffix Ranges short-circuit locally with 416;
+        //    Multi-part Range coalesces to single range `bytes=0-3`;
+        //    Bogus `200 OK text/html` primary node fails over to `/good` backup node!
+        let play = proxy.register_track(ResolvedTrack {
+            song_mid: "007GuardFailover".to_string(),
+            media_mid: "007GuardFailover".to_string(),
+            upstream_url: format!("http://127.0.0.1:{port}/html200"),
+            fallback_urls: vec![format!("http://127.0.0.1:{port}/good")],
+            quality: "sq".to_string(),
+            format: "flac".to_string(),
+            content_type: "audio/flac".to_string(),
+            is_preview: false,
+            is_encrypted: false,
+            decryptor: None,
+            referer: "https://y.qq.com/".to_string(),
+            cookie: None,
+        });
+
+        let inv_resp = client
+            .get(&play.url)
+            .header(RANGE, "bytes=500-200")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inv_resp.status(), reqwest::StatusCode::RANGE_NOT_SATISFIABLE);
+
+        let zero_suffix = client
+            .get(&play.url)
+            .header(RANGE, "bytes=-0")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(zero_suffix.status(), reqwest::StatusCode::RANGE_NOT_SATISFIABLE);
+
+        let multi_resp = client
+            .get(&play.url)
+            .header(RANGE, "bytes=0-3, 100-200")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(multi_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(multi_resp.bytes().await.unwrap().as_ref(), b"fLaC");
+
+        // 2. Dropping downstream client response releases hanging upstream stream immediately (<500ms, NOT 30s)
+        let play_slow = proxy.register_track(ResolvedTrack {
+            song_mid: "008SlowAbort".to_string(),
+            media_mid: "008SlowAbort".to_string(),
+            upstream_url: format!("http://127.0.0.1:{port}/slow"),
+            fallback_urls: Vec::new(),
+            quality: "sq".to_string(),
+            format: "flac".to_string(),
+            content_type: "audio/flac".to_string(),
+            is_preview: false,
+            is_encrypted: false,
+            decryptor: None,
+            referer: "https://y.qq.com/".to_string(),
+            cookie: None,
+        });
+
+        let notified = dropped_notify.notified();
+        let mut slow_resp = client.get(&play_slow.url).send().await.unwrap();
+        let first_chunk = slow_resp.chunk().await.unwrap().unwrap();
+        assert_eq!(first_chunk.as_ref(), b"fLaC");
+        drop(slow_resp);
+
+        tokio::time::timeout(Duration::from_millis(800), notified)
+            .await
+            .expect("upstream hanging stream should be dropped immediately when client disconnects");
     }
 }

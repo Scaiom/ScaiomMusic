@@ -1,24 +1,39 @@
-use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use reqwest::header::CONTENT_TYPE;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State};
-use tokio::sync::RwLock;
+use serde_json::Value;
+use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
+use crate::desktop_lyric::{
+    self, DesktopLyricBoundsPatch, DesktopLyricRuntimeState, DesktopLyricStateSnapshot,
+};
+use crate::media_controls::{
+    self, GlobalShortcutsRuntimeState, GlobalShortcutsStatusDto, MediaControlsState,
+    MediaControlsSyncInput,
+};
 use crate::playback_state::{
-    self, PersistedPlaybackState, TrayRuntimeState, TRAY_ID,
+    self, GlobalShortcutsConfig, PersistedDesktopLyricState, PersistedPlaybackState,
+    TrayRuntimeState,
 };
 
+use crate::cloud_sync::{
+    self, CloudSyncConfigInput, CloudSyncConfigView, CloudSyncPullResult, CloudSyncPushResult,
+    CloudSyncTestResult,
+};
 use crate::netease;
 use crate::qq::amll_index;
 use crate::qq::catalog;
 use crate::qq::login::{self, AuthStatus, QrLoginStatus, QrLoginType};
 use crate::qq::lyric::{self, AmllOfflineStatus, ParsedLyrics};
 use crate::qq::models::{
-    AlbumSummary, ArtistDetail, CommentItem, DiscoverFeed, HomeFeed, LibraryData, PlaylistDetail,
-    PlaylistSummary, SearchResult, Song, UserProfile, DEFAULT_AVATAR_URL,
+    AlbumSummary, ArtistDetail, CloudArchiveSnapshot, CommentItem, DiscoverFeed, HomeFeed,
+    LibraryData, NeteaseArchiveData, PlaylistDetail, PlaylistSummary, QqArchiveData, SearchResult,
+    Song, UserProfile, DEFAULT_AVATAR_URL,
 };
 
 /// 歌手单曲分页响应（对齐前端 `ArtistSongsPage`）。
@@ -38,8 +53,10 @@ pub struct ArtistAlbumsPageDto {
     pub total: u32,
     pub has_more: bool,
 }
+use crate::local_library::{self, LocalLibraryStore};
 use crate::qq::stream::{self, PlayUrlResult};
 use crate::qq::AppState;
+use std::sync::Arc;
 
 /// 对齐前端 `src/types/music.ts` 的 `QrCodeResponse`（同时兼容 `"qq"` / `"wx"` / `"netease"`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -495,6 +512,95 @@ pub async fn catalog_toggle_like(
     catalog::toggle_like(&state.client, song_id, clean_mid, like).await
 }
 
+/// 10b. 并发拉取双平台官方听歌档案快照（网易云官方档案 + QQ 音乐安全只读档案）。
+#[tauri::command]
+pub async fn archive_get_cloud_stats(
+    state: State<'_, AppState>,
+) -> Result<CloudArchiveSnapshot, String> {
+    let (netease_res, qq_res) = tokio::join!(
+        netease::catalog::fetch_listening_archive(&state.netease),
+        catalog::fetch_listening_archive(&state.client),
+    );
+
+    let netease = match netease_res {
+        Ok(data) => data,
+        Err(err) => NeteaseArchiveData {
+            logged_in: state.netease.is_logged_in().await,
+            note: Some(format!("拉取网易云官方档案失败：{err}")),
+            ..Default::default()
+        },
+    };
+    let qq = match qq_res {
+        Ok(data) => data,
+        Err(err) => QqArchiveData {
+            logged_in: state.client.is_logged_in().await,
+            note: Some(format!("拉取 QQ 音乐官方档案失败：{err}")),
+            ..Default::default()
+        },
+    };
+
+    let fetched_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    Ok(CloudArchiveSnapshot {
+        fetched_at,
+        netease,
+        qq,
+    })
+}
+
+/// 10c. 网易云官方听歌打卡（`/api/feedback/weblog`），未登录或 `song_id == 0` 静默返回 `false`。
+#[tauri::command]
+pub async fn netease_scrobble_play(
+    state: State<'_, AppState>,
+    song_id: u64,
+    source_id: Option<String>,
+    played_secs: u64,
+) -> Result<bool, String> {
+    netease::catalog::scrobble_play(&state.netease, song_id, source_id.as_deref(), played_secs)
+        .await
+}
+
+// ============================================================================
+// Listening Archive Cloud Sync Commands (REST API + WebDAV, Zero-CORS)
+// ============================================================================
+
+/// 10d. 读取本地云同步配置脱敏视图。
+#[tauri::command]
+pub async fn cloud_sync_get_config() -> Result<CloudSyncConfigView, String> {
+    Ok(cloud_sync::get_config())
+}
+
+/// 10e. 保存云同步配置（密钥三态语义：`None` 保留、`Some("")` 清空、`Some(v)` 更新）。
+#[tauri::command]
+pub async fn cloud_sync_save_config(
+    config: CloudSyncConfigInput,
+) -> Result<CloudSyncConfigView, String> {
+    cloud_sync::save_config(config)
+}
+
+/// 10f. 测试云同步连接与鉴权状态（可选传入临时草稿配置，测试不修改磁盘配置）。
+#[tauri::command]
+pub async fn cloud_sync_test(
+    config: Option<CloudSyncConfigInput>,
+) -> Result<CloudSyncTestResult, String> {
+    cloud_sync::test_connection(config).await
+}
+
+/// 10g. 从云端拉取听歌档案 JSON。
+#[tauri::command]
+pub async fn cloud_sync_pull() -> Result<CloudSyncPullResult, String> {
+    cloud_sync::pull_archive().await
+}
+
+/// 10h. 推送听歌档案 JSON 到云端并更新本地同步时间戳与状态。
+#[tauri::command]
+pub async fn cloud_sync_push(payload_json: String) -> Result<CloudSyncPushResult, String> {
+    cloud_sync::push_archive(payload_json).await
+}
+
 /// 11. 获取并解密解析逐字歌词（QQ: QRC + AMLL `qq-lyrics`；网易云: YRC + AMLL `ncm-lyrics`）。
 #[tauri::command]
 pub async fn lyric_get(
@@ -592,10 +698,52 @@ pub async fn stream_get_play_url(
 
 const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ARTWORK_CACHE_ENTRIES: usize = 48;
+const ARTWORK_FETCH_TIMEOUT_SECS: u64 = 8;
 
-fn artwork_cache() -> &'static RwLock<HashMap<String, String>> {
-    static CACHE: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+struct ArtworkLruCache {
+    capacity: usize,
+    entries: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl ArtworkLruCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: HashMap::with_capacity(capacity),
+            order: VecDeque::with_capacity(capacity),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<String> {
+        let val = self.entries.get(key)?.clone();
+        if self.order.back().map(String::as_str) != Some(key) {
+            self.order.retain(|k| k != key);
+            self.order.push_back(key.to_string());
+        }
+        Some(val)
+    }
+
+    fn insert(&mut self, key: String, val: String) {
+        if self.entries.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        } else {
+            while self.entries.len() >= self.capacity {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, val);
+    }
+}
+
+fn artwork_cache() -> &'static Mutex<ArtworkLruCache> {
+    static CACHE: OnceLock<Mutex<ArtworkLruCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ArtworkLruCache::new(MAX_ARTWORK_CACHE_ENTRIES)))
 }
 
 fn infer_image_mime(content_type: Option<&str>, bytes: &[u8]) -> &'static str {
@@ -653,42 +801,57 @@ fn resolve_artwork_referer(url: &str) -> &'static str {
     }
 }
 
-/// 13. 通过后端 HTTP 客户端拉取专辑封面并编码为 Data URL，供 WebGL 纹理无 CORS 限制直接采样。
-#[tauri::command]
-pub async fn artwork_fetch_data_url(
-    state: State<'_, AppState>,
-    url: String,
-) -> Result<String, String> {
-    let trimmed = url.trim();
+/// 规范化封面请求 URL：支持 `data:image/` 直返，并自动将协议相对路径 `//...` 补全为 `https://...`。
+pub(crate) fn normalize_artwork_fetch_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("封面地址为空".to_string());
     }
     if trimmed.starts_with("data:image/") {
         return Ok(trimmed.to_string());
     }
-    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-        return Err("不支持的封面协议，仅允许 http/https".to_string());
+    if trimmed.starts_with("//") {
+        return Ok(format!("https:{trimmed}"));
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return Ok(trimmed.to_string());
+    }
+    Err("不支持的封面协议，仅允许 http/https".to_string())
+}
+
+/// 13. 通过后端 HTTP 客户端拉取专辑封面并编码为 Data URL，供 WebGL 纹理无 CORS 限制直接采样。
+#[tauri::command]
+pub async fn artwork_fetch_data_url(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<String, String> {
+    let normalized = normalize_artwork_fetch_url(&url)?;
+    if normalized.starts_with("data:image/") {
+        return Ok(normalized);
     }
 
-    {
-        let cache = artwork_cache().read().await;
-        if let Some(hit) = cache.get(trimmed) {
-            return Ok(hit.clone());
+    if let Ok(mut cache) = artwork_cache().lock() {
+        if let Some(hit) = cache.get(&normalized) {
+            return Ok(hit);
         }
     }
 
-    let referer = resolve_artwork_referer(trimmed);
+    let referer = resolve_artwork_referer(&normalized);
     let response = state
         .client
         .http()
-        .get(trimmed)
+        .get(&normalized)
         .header("Referer", referer)
+        .timeout(Duration::from_secs(ARTWORK_FETCH_TIMEOUT_SECS))
         .send()
         .await
         .map_err(|e| format!("拉取专辑封面失败: {e}"))?;
 
     if !response.status().is_success() {
-        return Err(format!("封面请求返回异常状态码: {}", response.status()));
+        return Err(format!(
+            "封面请求返回异常状态码: HTTP {}",
+            response.status().as_u16()
+        ));
     }
 
     if let Some(len) = response.content_length() {
@@ -716,54 +879,277 @@ pub async fn artwork_fetch_data_url(
     let encoded = BASE64_STANDARD.encode(&bytes);
     let data_url = format!("data:{mime};base64,{encoded}");
 
-    {
-        let mut cache = artwork_cache().write().await;
-        if cache.len() >= MAX_ARTWORK_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(trimmed.to_string(), data_url.clone());
+    if let Ok(mut cache) = artwork_cache().lock() {
+        cache.insert(normalized, data_url.clone());
     }
 
     Ok(data_url)
 }
 
-/// 14. 枚举本机已安装的系统字体名称列表，供歌词自定义字体选择器使用。
-#[tauri::command]
-pub async fn system_list_fonts() -> Result<Vec<String>, String> {
-    #[cfg(target_os = "windows")]
-    {
-        let output = tokio::task::spawn_blocking(|| {
-            use std::collections::BTreeSet;
-            use std::os::windows::process::CommandExt;
-            use std::process::Command;
+/// 解析 Windows 字体注册表项名称（如 `"Microsoft YaHei & Microsoft YaHei UI (TrueType)"`、
+/// `"Consolas Bold Italic (TrueType)"`），剥离技术括号后缀、拆分 `.ttc` `&` 合集并归一化主字体家族名。
+pub(crate) fn parse_registry_font_value_names(raw_value_name: &str, out: &mut BTreeSet<String>) {
+    let mut base = raw_value_name.trim();
+    if base.is_empty() {
+        return;
+    }
 
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let mut set = BTreeSet::new();
-            let ps_script = "Add-Type -AssemblyName System.Drawing; (New-Object System.Drawing.Text.InstalledFontCollection).Families | ForEach-Object { $_.Name }";
-            if let Ok(out) = Command::new("powershell")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-                .output()
+    // Strip trailing parenthetical font tech tags such as `(TrueType)`, `(OpenType)`, `(VGA res)`, `(All res)`
+    while base.ends_with(')') {
+        if let Some(open_idx) = base.rfind('(') {
+            let candidate_prefix = base[..open_idx].trim_end();
+            if candidate_prefix.is_empty() {
+                break;
+            }
+            base = candidate_prefix;
+        } else {
+            break;
+        }
+    }
+
+    const STYLE_SUFFIXES: &[&str] = &[
+        " Bold Italic",
+        " Bold Oblique",
+        " Demi Bold",
+        " Semi Bold",
+        " Extra Bold",
+        " Extra Light",
+        " Ultra Light",
+        " SemiLight",
+        " Semilight",
+        " SemiBold",
+        " Semibold",
+        " ExtraBold",
+        " ExtraLight",
+        " UltraLight",
+        " Regular",
+        " Normal",
+        " Medium",
+        " Italic",
+        " Oblique",
+        " Bold",
+        " Light",
+        " Thin",
+        " Black",
+        " Heavy",
+    ];
+
+    for part in base.split('&') {
+        let mut family = part.trim();
+        if family.is_empty() || family.starts_with('@') {
+            continue;
+        }
+        // Strip trailing bitmap point-size descriptors like `"Courier 10,12,15"`
+        if let Some((before_space, tail)) = family.rsplit_once(' ') {
+            if !before_space.trim().is_empty()
+                && tail.contains(',')
+                && tail.bytes().all(|b| b.is_ascii_digit() || b == b',')
             {
-                if out.status.success() {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    for line in stdout.lines() {
-                        let name = line.trim();
-                        if !name.is_empty() && !name.starts_with('@') {
-                            set.insert(name.to_string());
+                family = before_space.trim();
+            }
+        }
+        // Strip style/weight suffixes iteratively to recover clean CSS font-family names (UTF-8 char-boundary safe!)
+        loop {
+            let mut stripped_any = false;
+            for suffix in STYLE_SUFFIXES {
+                if family.len() > suffix.len() {
+                    let split_at = family.len() - suffix.len();
+                    if family.is_char_boundary(split_at)
+                        && family[split_at..].eq_ignore_ascii_case(suffix)
+                    {
+                        let trimmed_head = family[..split_at].trim_end();
+                        if !trimmed_head.is_empty() {
+                            family = trimmed_head;
+                            stripped_any = true;
+                            break;
                         }
                     }
                 }
             }
-            set.into_iter().collect::<Vec<String>>()
+            if !stripped_any {
+                break;
+            }
+        }
+        if !family.is_empty() && !family.starts_with('@') {
+            out.insert(family.to_string());
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn enumerate_fonts_from_windows_registry() -> Vec<String> {
+    use std::ptr;
+
+    type HKEY = isize;
+    const HKEY_LOCAL_MACHINE: HKEY = -2147483646i32 as isize; // 0x80000002
+    const HKEY_CURRENT_USER: HKEY = -2147483647i32 as isize; // 0x80000001
+    const KEY_READ: u32 = 0x20019;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_MORE_DATA: u32 = 234;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: HKEY,
+            lpsubkey: *const u16,
+            uloptions: u32,
+            samdesired: u32,
+            phkresult: *mut HKEY,
+        ) -> u32;
+
+        fn RegEnumValueW(
+            hkey: HKEY,
+            dwindex: u32,
+            lpvaluename: *mut u16,
+            lpcchvaluename: *mut u32,
+            lpreserved: *mut u32,
+            lptype: *mut u32,
+            lpdata: *mut u8,
+            lpcbdata: *mut u32,
+        ) -> u32;
+
+        fn RegCloseKey(hkey: HKEY) -> u32;
+    }
+
+    let mut subkey_utf16: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"
+        .encode_utf16()
+        .collect();
+    subkey_utf16.push(0);
+
+    let mut families = BTreeSet::new();
+    let mut name_buf = vec![0u16; 1024];
+
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let mut hkey: HKEY = 0;
+        let open_rc =
+            unsafe { RegOpenKeyExW(root, subkey_utf16.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if open_rc != ERROR_SUCCESS || hkey == 0 {
+            continue;
+        }
+
+        let mut index: u32 = 0;
+        loop {
+            let mut cch_name = name_buf.len() as u32;
+            let rc = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut cch_name,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            if rc == ERROR_SUCCESS {
+                let len = (cch_name as usize).min(name_buf.len());
+                let raw_name = String::from_utf16_lossy(&name_buf[..len]);
+                parse_registry_font_value_names(&raw_name, &mut families);
+                index = index.saturating_add(1);
+            } else if rc == ERROR_MORE_DATA && name_buf.len() < 16_384 {
+                name_buf.resize(name_buf.len() * 2, 0);
+            } else {
+                break;
+            }
+        }
+
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
+
+    families.into_iter().collect()
+}
+
+#[cfg(target_os = "windows")]
+fn fallback_powershell_fonts_with_timeout() -> Vec<String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ps_script = "Add-Type -AssemblyName System.Drawing; (New-Object System.Drawing.Text.InstalledFontCollection).Families | ForEach-Object { $_.Name }";
+    let Ok(mut child) = Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Vec::new();
+                }
+                let mut stdout_bytes = Vec::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_end(&mut stdout_bytes);
+                }
+                let mut set = BTreeSet::new();
+                for line in String::from_utf8_lossy(&stdout_bytes).lines() {
+                    let name = line.trim();
+                    if !name.is_empty() && !name.starts_with('@') {
+                        set.insert(name.to_string());
+                    }
+                }
+                return set.into_iter().collect();
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Vec::new();
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Vec::new();
+            }
+        }
+    }
+}
+
+/// 14. 枚举本机已安装的系统字体名称列表（会话级 `OnceLock` 缓存 + 纯 Rust Win32 注册表 <1ms 零黑窗直读）。
+#[tauri::command]
+pub async fn system_list_fonts() -> Result<Vec<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        static SYSTEM_FONTS_CACHE: OnceLock<Vec<String>> = OnceLock::new();
+        if let Some(cached) = SYSTEM_FONTS_CACHE.get() {
+            return Ok(cached.clone());
+        }
+
+        let fonts = tokio::task::spawn_blocking(|| {
+            if let Some(cached) = SYSTEM_FONTS_CACHE.get() {
+                return cached.clone();
+            }
+            let mut resolved = enumerate_fonts_from_windows_registry();
+            if resolved.is_empty() {
+                resolved = fallback_powershell_fonts_with_timeout();
+            }
+            if !resolved.is_empty() {
+                let _ = SYSTEM_FONTS_CACHE.set(resolved.clone());
+            }
+            resolved
         })
         .await
         .map_err(|e| format!("枚举系统字体失败: {e}"))?;
-        return Ok(output);
+
+        return Ok(fonts);
     }
 
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = parse_registry_font_value_names;
         Ok(Vec::new())
     }
 }
@@ -778,44 +1164,42 @@ pub async fn playback_load_state() -> Result<Option<PersistedPlaybackState>, Str
 #[tauri::command]
 pub async fn playback_save_state(
     tray_state: State<'_, TrayRuntimeState>,
+    shortcuts_state: State<'_, GlobalShortcutsRuntimeState>,
+    desktop_lyric_state: State<'_, DesktopLyricRuntimeState>,
     mut state: PersistedPlaybackState,
 ) -> Result<(), String> {
     tray_state.set_close_to_tray(state.close_to_tray);
     if state.window_bounds.is_none() {
         state.window_bounds = tray_state.get_window_bounds();
     }
+    if state.global_shortcuts.is_none() {
+        state.global_shortcuts = Some(shortcuts_state.get_config());
+    }
+    if state.desktop_lyric.is_none() {
+        state.desktop_lyric = Some(desktop_lyric_state.get_persisted_state());
+    }
     playback_state::save_playback_state(&state)
 }
 
-/// 17. 更新系统托盘悬停提示与播放/暂停菜单项文案。
+/// 17. 更新系统托盘悬停提示、曲目抬头、播停文案、喜欢勾选与播放模式子菜单（带脏值比对去重）。
 #[tauri::command]
 pub async fn tray_update_state(
     app: AppHandle,
-    tray_state: State<'_, TrayRuntimeState>,
+    _tray_state: State<'_, TrayRuntimeState>,
     song_title: Option<String>,
     artist_text: Option<String>,
     is_playing: bool,
+    is_liked: Option<bool>,
+    play_mode: Option<String>,
 ) -> Result<(), String> {
-    tray_state.update_play_pause_label(is_playing);
-
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let tooltip = match (
-            song_title.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            artist_text.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        ) {
-            (Some(title), Some(artist)) => {
-                let prefix = if is_playing { "正在播放" } else { "已暂停" };
-                format!("ScaiomMusic · {prefix}：{title} - {artist}")
-            }
-            (Some(title), None) => {
-                let prefix = if is_playing { "正在播放" } else { "已暂停" };
-                format!("ScaiomMusic · {prefix}：{title}")
-            }
-            _ => "ScaiomMusic".to_string(),
-        };
-        let _ = tray.set_tooltip(Some(tooltip));
-    }
-
+    media_controls::sync_tray_presentation_deduped(
+        &app,
+        song_title.as_deref(),
+        artist_text.as_deref(),
+        is_playing,
+        is_liked,
+        play_mode.as_deref(),
+    );
     Ok(())
 }
 
@@ -834,11 +1218,224 @@ pub async fn window_set_close_to_tray(
 pub async fn app_exit_now(
     app: AppHandle,
     tray_state: State<'_, TrayRuntimeState>,
+    media_controls_state: State<'_, MediaControlsState>,
 ) -> Result<(), String> {
     tray_state.mark_quitting();
+    desktop_lyric::destroy_on_app_exit(&app);
+    media_controls_state.detach();
+    let _ = app.global_shortcut().unregister_all();
     playback_state::remove_instance_lock();
     app.exit(0);
     Ok(())
+}
+
+// ============================================================================
+// Native Media Controls (SMTC), Global Shortcuts & Desktop Floating Lyric
+// ============================================================================
+
+/// 19a. 同步当前播放曲目元信息与时间进度到系统 SMTC，并联动刷新托盘喜欢与播放模式状态。
+#[tauri::command]
+pub async fn media_controls_sync(
+    app: AppHandle,
+    media_controls_state: State<'_, MediaControlsState>,
+    payload: MediaControlsSyncInput,
+) -> Result<(), String> {
+    media_controls_state.sync(&payload);
+    media_controls::sync_tray_extensions_from_media(&app, &payload);
+    Ok(())
+}
+
+/// 19b. 读取当前系统全局快捷键配置与注册冲突详情。
+#[tauri::command]
+pub async fn global_shortcuts_get_config(
+    shortcuts_state: State<'_, GlobalShortcutsRuntimeState>,
+) -> Result<GlobalShortcutsStatusDto, String> {
+    Ok(shortcuts_state.get_status())
+}
+
+/// 19c. 更新并持久化系统全局快捷键配置，立即重新注册生效。
+#[tauri::command]
+pub async fn global_shortcuts_set_config(
+    app: AppHandle,
+    shortcuts_state: State<'_, GlobalShortcutsRuntimeState>,
+    config: GlobalShortcutsConfig,
+) -> Result<GlobalShortcutsStatusDto, String> {
+    Ok(shortcuts_state.apply_config(&app, config, true))
+}
+
+/// 19d. 一键开启或关闭全部系统全局快捷键并持久化。
+#[tauri::command]
+pub async fn global_shortcuts_set_enabled(
+    app: AppHandle,
+    shortcuts_state: State<'_, GlobalShortcutsRuntimeState>,
+    enabled: bool,
+) -> Result<GlobalShortcutsStatusDto, String> {
+    let mut cfg = shortcuts_state.get_config();
+    cfg.enabled = enabled;
+    Ok(shortcuts_state.apply_config(&app, cfg, true))
+}
+
+/// 19e. 开关原生透明置顶桌面悬浮逐字歌词窗口。
+#[tauri::command]
+pub async fn desktop_lyric_toggle(
+    app: AppHandle,
+    visible: Option<bool>,
+) -> Result<PersistedDesktopLyricState, String> {
+    desktop_lyric::toggle_desktop_lyric(&app, visible)
+}
+
+/// 19f. 设置桌面悬浮歌词鼠标穿透锁定状态（`set_ignore_cursor_events`）。
+#[tauri::command]
+pub async fn desktop_lyric_set_locked(
+    app: AppHandle,
+    locked: bool,
+) -> Result<PersistedDesktopLyricState, String> {
+    desktop_lyric::set_desktop_lyric_locked(&app, locked)
+}
+
+/// 19g. 读取桌面悬浮歌词窗口配置状态及最近一次同步锚点缓存。
+#[tauri::command]
+pub async fn desktop_lyric_get_state(
+    app: AppHandle,
+) -> Result<DesktopLyricStateSnapshot, String> {
+    Ok(desktop_lyric::get_desktop_lyric_snapshot(&app))
+}
+
+/// 19h. 持久化桌面悬浮歌词窗口坐标、尺寸与字号/配色/译文/双行样式偏好。
+#[tauri::command]
+pub async fn desktop_lyric_save_bounds(
+    app: AppHandle,
+    patch: DesktopLyricBoundsPatch,
+) -> Result<PersistedDesktopLyricState, String> {
+    desktop_lyric::save_bounds_and_prefs(&app, patch)
+}
+
+/// 19i. 接收主窗口离散歌词与时间锚点并精准 `emit_to("desktop-lyric", ...)` 推送。
+#[tauri::command]
+pub async fn desktop_lyric_sync(app: AppHandle, payload: Value) -> Result<(), String> {
+    desktop_lyric::sync_lyrics_anchor(&app, payload)
+}
+
+/// 19j. 桌面歌词悬停控制条向主窗口转发轻量播控动作（上一首/播停/下一首/喜欢）。
+#[tauri::command]
+pub async fn desktop_lyric_dispatch_action(app: AppHandle, action: String) -> Result<(), String> {
+    let trimmed = action.trim();
+    if matches!(
+        trimmed,
+        "toggle-play" | "play" | "pause" | "prev" | "next" | "toggle-like"
+    ) {
+        let _ = app.emit_to("main", "tray-action", trimmed);
+    }
+    Ok(())
+}
+
+// ============================================================================
+// System Explorer & Persistent Local Music Library Commands
+// ============================================================================
+
+/// 在系统文件管理器中打开本地目录或定位文件（仅用于本地曲库与离线缓存目录）。
+#[tauri::command]
+pub async fn system_open_path(path: String) -> Result<(), String> {
+    local_library::open_path_in_explorer(path).await
+}
+
+/// 获取持久化本地音乐库快照（动态绑定当前存活端口封面 URL）。
+#[tauri::command]
+pub async fn local_library_get_snapshot(
+    state: State<'_, AppState>,
+    local_library: State<'_, Arc<LocalLibraryStore>>,
+) -> Result<crate::local_library::LocalLibrarySnapshot, String> {
+    let _ = state.ensure_stream_proxy_started().await;
+    Ok(local_library.build_snapshot(Some(&state.stream_proxy)))
+}
+
+/// 添加并递归扫描本地音乐文件夹（传空时自动唤起原生 `rfd` 目录选择器），返回最新快照。
+#[tauri::command]
+pub async fn local_library_add_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    local_library: State<'_, Arc<LocalLibraryStore>>,
+    folder_path: Option<String>,
+) -> Result<Option<crate::local_library::LocalLibrarySnapshot>, String> {
+    let chosen = match folder_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(p) => p,
+        None => match local_library::pick_folder_dialog(&app, Some("选择要导入的本地音乐文件夹".to_string())).await? {
+            Some(p) => p,
+            None => return Ok(None),
+        },
+    };
+
+    let lib = local_library.inner().clone();
+    tokio::task::spawn_blocking(move || lib.add_folder(&chosen))
+        .await
+        .map_err(|e| format!("扫描本地音乐文件夹任务异常: {e}"))??;
+
+    let _ = state.ensure_stream_proxy_started().await;
+    Ok(Some(local_library.build_snapshot(Some(&state.stream_proxy))))
+}
+
+/// 从本地音乐库移除指定目录及其索引曲目（不删除磁盘文件），返回最新快照。
+#[tauri::command]
+pub async fn local_library_remove_folder(
+    state: State<'_, AppState>,
+    local_library: State<'_, Arc<LocalLibraryStore>>,
+    folder_path: String,
+) -> Result<crate::local_library::LocalLibrarySnapshot, String> {
+    let lib = local_library.inner().clone();
+    tokio::task::spawn_blocking(move || lib.remove_folder(&folder_path))
+        .await
+        .map_err(|e| format!("移除本地音乐目录任务异常: {e}"))??;
+
+    let _ = state.ensure_stream_proxy_started().await;
+    Ok(local_library.build_snapshot(Some(&state.stream_proxy)))
+}
+
+/// 增量重新扫描所有已添加的本地音乐文件夹（自动清理已删除文件、识别新增音频与 `.lrc`）。
+#[tauri::command]
+pub async fn local_library_rescan(
+    state: State<'_, AppState>,
+    local_library: State<'_, Arc<LocalLibraryStore>>,
+) -> Result<crate::local_library::LocalLibrarySnapshot, String> {
+    let lib = local_library.inner().clone();
+    tokio::task::spawn_blocking(move || lib.rescan_all())
+        .await
+        .map_err(|e| format!("重新扫描本地音乐库任务异常: {e}"))??;
+
+    let _ = state.ensure_stream_proxy_started().await;
+    Ok(local_library.build_snapshot(Some(&state.stream_proxy)))
+}
+
+/// 跨重启稳定的本地音频流按需注册入口：校验持久化白名单并签发当前存活端口 `/local-audio/{token}`。
+#[tauri::command]
+pub async fn local_library_resolve_stream(
+    state: State<'_, AppState>,
+    local_library: State<'_, Arc<LocalLibraryStore>>,
+    path: String,
+) -> Result<crate::local_library::LocalResolvedStreamDto, String> {
+    local_library::resolve_local_stream(&state, &local_library, &path).await
+}
+
+/// 读取本地音频同目录 `.lrc` 或内嵌歌词标签（优先级：同目录 `.lrc` > 音频内嵌歌词）。
+#[tauri::command]
+pub async fn local_library_get_lyrics(
+    local_library: State<'_, Arc<LocalLibraryStore>>,
+    path: String,
+) -> Result<Option<crate::qq::lyric::ParsedLyrics>, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let stripped = trimmed.strip_prefix("local-path:").unwrap_or(trimmed);
+    let target_path = match local_library.find_track_by_path_or_id(stripped) {
+        Some(tr) => std::path::PathBuf::from(tr.path),
+        None => std::path::PathBuf::from(local_library::normalize_input_path(stripped)),
+    };
+    if !local_library.is_path_authorized(&target_path) || !target_path.is_file() {
+        return Ok(None);
+    }
+    tokio::task::spawn_blocking(move || crate::local_library::read_local_track_lyrics(&target_path))
+        .await
+        .map_err(|e| format!("读取本地歌词任务异常: {e}"))
 }
 
 #[cfg(test)]
@@ -884,5 +1481,71 @@ mod tests {
         let val = serde_json::to_value(&dto).expect("serialize QrCodeResponseDto");
         assert_eq!(val["loginType"], "netease");
         assert_eq!(val["token"], "unikey-123");
+    }
+
+    #[test]
+    fn test_artwork_lru_cache_and_protocol_relative_url_normalization() {
+        assert_eq!(
+            normalize_artwork_fetch_url("  //y.gtimg.cn/music/photo_new/T002R500x500M000.jpg ")
+                .unwrap(),
+            "https://y.gtimg.cn/music/photo_new/T002R500x500M000.jpg"
+        );
+        assert_eq!(
+            normalize_artwork_fetch_url("data:image/png;base64,AAAA").unwrap(),
+            "data:image/png;base64,AAAA"
+        );
+        assert!(normalize_artwork_fetch_url("javascript:alert(1)").is_err());
+
+        // True LRU: hitting `k1` promotes it so inserting `k4` evicts `k2` instead of clearing the whole table!
+        let mut lru = ArtworkLruCache::new(3);
+        lru.insert("k1".to_string(), "v1".to_string());
+        lru.insert("k2".to_string(), "v2".to_string());
+        lru.insert("k3".to_string(), "v3".to_string());
+        assert_eq!(lru.get("k1").as_deref(), Some("v1"));
+        lru.insert("k4".to_string(), "v4".to_string());
+        assert!(lru.get("k2").is_none(), "least-recently-used k2 must be evicted");
+        assert_eq!(lru.get("k1").as_deref(), Some("v1"));
+        assert_eq!(lru.get("k3").as_deref(), Some("v3"));
+        assert_eq!(lru.get("k4").as_deref(), Some("v4"));
+    }
+
+    #[test]
+    fn test_registry_font_parser_and_native_windows_font_enumeration() {
+        let mut parsed = BTreeSet::new();
+        parse_registry_font_value_names(
+            "Microsoft YaHei Bold & Microsoft YaHei UI Bold (TrueType)",
+            &mut parsed,
+        );
+        parse_registry_font_value_names("Consolas Italic (TrueType)", &mut parsed);
+        parse_registry_font_value_names("Cascadia Code (OpenType)", &mut parsed);
+        parse_registry_font_value_names("@SimSun (TrueType)", &mut parsed);
+        parse_registry_font_value_names("Courier 10,12,15 (VGA res)", &mut parsed);
+        parse_registry_font_value_names("汉仪旗黑 (TrueType)", &mut parsed);
+        parse_registry_font_value_names("思源宋体 SemiBold & 思源黑体 Medium (OpenType)", &mut parsed);
+
+        assert!(parsed.contains("Microsoft YaHei"));
+        assert!(parsed.contains("Microsoft YaHei UI"));
+        assert!(parsed.contains("Consolas"));
+        assert!(parsed.contains("Cascadia Code"));
+        assert!(parsed.contains("Courier"));
+        assert!(parsed.contains("汉仪旗黑"));
+        assert!(parsed.contains("思源宋体"));
+        assert!(parsed.contains("思源黑体"));
+        assert!(!parsed.iter().any(|f| f.starts_with('@')));
+
+        #[cfg(target_os = "windows")]
+        {
+            let t0 = std::time::Instant::now();
+            let fonts = enumerate_fonts_from_windows_registry();
+            let elapsed = t0.elapsed();
+            assert!(
+                !fonts.is_empty(),
+                "native Windows registry font enumeration must return installed system fonts"
+            );
+            assert!(
+                elapsed < Duration::from_millis(250),
+                "registry font enumeration should complete in milliseconds, took {elapsed:?}"
+            );
+        }
     }
 }

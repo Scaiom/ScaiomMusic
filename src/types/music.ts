@@ -14,6 +14,20 @@ export function getSongUniqueKey(
   return cleanMid ? `${p}:${cleanMid}` : `${p}:id:${song.id}`;
 }
 
+export function isLocalTrackMid(songMid?: string | null): boolean {
+  const m = (songMid ?? '').trim();
+  return m.startsWith('local-file:');
+}
+
+export function isLikeableSong(
+  song: Pick<Song, 'id' | 'mid'> | null | undefined
+): boolean {
+  if (!song) return false;
+  if (!Number.isFinite(song.id) || song.id <= 0) return false;
+  if (isLocalTrackMid(song.mid)) return false;
+  return true;
+}
+
 export function isSameTrack(
   a: Pick<Song, 'id' | 'mid' | 'platform'> | null | undefined,
   b: Pick<Song, 'id' | 'mid' | 'platform'> | null | undefined
@@ -28,13 +42,82 @@ export type PlayQuality = 'std' | 'hq' | 'sq';
 
 export type PlayMode = 'sequence' | 'loop' | 'single' | 'shuffle';
 
+export type LoudnessMode = 'off' | 'gentle' | 'night';
+
+export type SpatialRoomPreset = 'off' | 'studio' | 'hall' | 'vinyl-room';
+
+export type PosterAspectRatio = '3:4' | '9:16' | '1:1';
+
+export interface CustomEqPreset {
+  id: string;
+  name: string;
+  gains: number[];
+  createdAt: number;
+}
+
+export interface QueueRemoveUndoEntry {
+  song: Song;
+  index: number;
+  wasInUpNext: boolean;
+  upNextIndex: number;
+  wasInShuffleForward?: boolean;
+  shuffleForwardIndex?: number;
+  removedAt: number;
+}
+
 export type LyricsLayout = 'centered' | 'split';
 
 /** Fullscreen player page visual style */
 export type PlayerStyle = 'editorial' | 'apple' | 'lyricify';
 
+/** Top-level fullscreen stage track: crystal-clear 3-way separation */
+export type StageMode = 'classic' | 'folia' | 'jizura';
+
+/** Six authentic Folia visual themes faithful to all 3 reference videos */
+export type FoliaThemeId =
+  | 'folia-orbit'
+  | 'folia-fume'
+  | 'folia-lumiere'
+  | 'folia-cadenza'
+  | 'folia-partita'
+  | 'folia-arc';
+
+export type JizuraResolutionMode = '1080p' | '2k';
+export type JizuraFpsMode = '60' | '24';
+
+export interface JizuraStageConfig {
+  /** 'auto' picks deterministically per song, or any of the 27 JIZURA style IDs */
+  styleId: string;
+  /** Blend album WebGL / custom wallpaper backdrop softly behind JIZURA posters */
+  blendAlbumBackdrop: boolean;
+  /** Backdrop blend intensity (0.25..0.8) when blendAlbumBackdrop is enabled */
+  backdropBlend: number;
+  /** Canvas resolution tier: native 2K (up to 2560px) vs 1080p */
+  resolutionMode: JizuraResolutionMode;
+  /** Playback cadence: true smooth 60fps vs cinematic anime 24fps */
+  fpsMode: JizuraFpsMode;
+}
+
+export type FoliaAtmosphereLevel = 'subtle' | 'balanced' | 'vivid';
+
+export interface FoliaStageConfig {
+  /** Visual atmosphere particle/geometry intensity */
+  atmosphereLevel: FoliaAtmosphereLevel;
+  /** Whether to render signature background echo typography / watermark walls */
+  showBackdropEcho: boolean;
+}
+
 /** Cross-style lyric rendering & typography style (Figure 4 / 5 / 6) */
 export type LyricStyle = 'apple-glow' | 'amll-duet' | 'editorial-bold';
+
+/** Cross-style lyric motion & animation physics preset (orthogonal to playerStyle & lyricStyle) */
+export type LyricMotionStyle =
+  | 'amll-spring'
+  | 'silky-fluid'
+  | 'jelly-bounce'
+  | 'cinema-focus'
+  | 'kinetic-slide'
+  | 'ink-handwrite';
 
 /** Lyric font mode: 'preset' uses authentic style-matched replica font, 'custom' uses user-chosen font */
 export type LyricFontMode = 'preset' | 'custom';
@@ -96,6 +179,9 @@ export interface ArtistRef {
   name: string;
   avatar?: string;
   platform?: MusicPlatform;
+  aliases?: string[];
+  songCount?: number;
+  albumCount?: number;
 }
 
 export interface ArtistTarget {
@@ -325,3 +411,117 @@ export interface PlayUrlResult {
   isPreview: boolean;
 }
 
+// ---------------------------------------------------------------------------
+// Official Multi-Platform Listening Archive & Cloud Sync Types
+// ---------------------------------------------------------------------------
+
+export interface OfficialPlayRecordItem {
+  playCount: number;
+  score: number;
+  song: Song;
+}
+
+export interface OfficialRecentSongItem {
+  playTimeMs: number;
+  song: Song;
+}
+
+export interface NeteaseArchiveData {
+  loggedIn: boolean;
+  userId: string;
+  nickname: string;
+  avatar: string;
+  level: number;
+  listenSongs: number;
+  createDays: number;
+  createTimeMs: number;
+  weekRecords: OfficialPlayRecordItem[];
+  allRecords: OfficialPlayRecordItem[];
+  recentSongs: OfficialRecentSongItem[];
+  recordsPrivate: boolean;
+  note?: string | null;
+}
+
+export interface QqReportHighlight {
+  title: string;
+  value: string;
+  subtitle?: string | null;
+}
+
+export interface QqArchiveData {
+  loggedIn: boolean;
+  uin: string;
+  nickname: string;
+  avatar: string;
+  isVip: boolean;
+  vipLevel: number;
+  musicLevel: number;
+  vipScore: number;
+  likedCount: number;
+  createdPlaylistCount: number;
+  favPlaylistCount: number;
+  signature?: string | null;
+  geneTags: string[];
+  reportHighlights: QqReportHighlight[];
+  note?: string | null;
+}
+
+export interface CloudArchiveSnapshot {
+  fetchedAt: number;
+  netease: NeteaseArchiveData;
+  qq: QqArchiveData;
+}
+
+export type CloudSyncMode = 'rest' | 'webdav';
+
+export interface CloudSyncConfigView {
+  enabled: boolean;
+  mode: CloudSyncMode;
+  endpointUrl: string;
+  hasToken: boolean;
+  tokenMasked: string;
+  profileId: string;
+  webdavUrl: string;
+  webdavUsername: string;
+  hasWebdavPassword: boolean;
+  webdavPath: string;
+  autoSync: boolean;
+  lastSyncAt: number;
+  lastSyncStatus: 'idle' | 'ok' | 'error';
+  lastSyncError?: string | null;
+}
+
+export interface CloudSyncConfigInput {
+  enabled: boolean;
+  mode: CloudSyncMode;
+  endpointUrl: string;
+  token?: string;
+  profileId: string;
+  webdavUrl: string;
+  webdavUsername: string;
+  webdavPassword?: string;
+  webdavPath: string;
+  autoSync: boolean;
+}
+
+export interface CloudSyncTestResult {
+  ok: boolean;
+  statusCode: number;
+  message: string;
+  latencyMs: number;
+  remoteExists: boolean;
+}
+
+export interface CloudSyncPullResult {
+  exists: boolean;
+  payloadJson?: string | null;
+  etag?: string | null;
+  pulledAt: number;
+}
+
+export interface CloudSyncPushResult {
+  ok: boolean;
+  etag?: string | null;
+  bytes: number;
+  pushedAt: number;
+}

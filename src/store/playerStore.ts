@@ -10,16 +10,37 @@ import {
   type PersistedPlaybackSession,
 } from '../services/api';
 import { isPredominantlyChineseLyrics } from '../utils/lyricMotion';
+import {
+  DEFAULT_BG_BLUR,
+  DEFAULT_DEPTH_BLUR_AMOUNT,
+  clampBgBlur,
+  clampDepthBlurAmount,
+  resolveEffectiveDepthBlurAmount,
+} from '../utils/lyricBlur';
+import {
+  clampLyricOffsetMs,
+  getSongLyricOffsetKey,
+  getSongLyricOffsetMs,
+  setSongLyricOffsetMs,
+} from '../utils/lyricOffsets';
 import type { LyricContentMode } from '../utils/lyricCensor';
 export type { LyricContentMode };
 import {
   DEFAULT_SIDEBAR_NAV_ORDER,
   getSongUniqueKey,
+  isLikeableSong,
   isSameTrack,
   resolvePlatform,
   type ActivePage,
   type ArtistTarget,
+  type FoliaAtmosphereLevel,
+  type FoliaStageConfig,
+  type FoliaThemeId,
+  type JizuraFpsMode,
+  type JizuraResolutionMode,
+  type JizuraStageConfig,
   type LyricFontMode,
+  type LyricMotionStyle,
   type LyricStyle,
   type LyricsLayout,
   type MusicPlatform,
@@ -27,19 +48,142 @@ import {
   type PlayMode,
   type PlayQuality,
   type PlayerStyle,
+  type QueueRemoveUndoEntry,
   type SidebarNavId,
   type Song,
+  type StageMode,
   type StageTab,
   type ThemeMode,
   type UserProfile,
 } from '../types/music';
+import {
+  consumeShuffleForwardTarget,
+  isSongLikedFast,
+  isTrackIdLikedFast,
+  mergeUniqueSongsToQueue,
+  pushToUpNextStack,
+  removeFromShuffleForwardStack,
+  removeFromUpNextStack,
+  reorderQueueState,
+  resolveNextTrackCandidate,
+  restoreQueueUndoState,
+} from '../utils/queueEngine';
+import {
+  computeStageScenePresetPatch,
+  flushIdleStorageWritesSync,
+  scheduleIdleStorageWrite,
+  type StageScenePresetConfig,
+} from '../utils/stageScenePreset';
+export { flushIdleStorageWritesSync, type StageScenePresetConfig };
 
 const SIDEBAR_ORDER_STORAGE_KEY = 'scaiom:sidebar-nav-order';
 const SEARCH_HISTORY_STORAGE_KEY = 'scaiom:search-history';
 const PLAYBACK_SESSION_STORAGE_KEY = 'scaiom:playback-session';
+const PLAY_HISTORY_STORAGE_KEY = 'scaiom:play-history-v1';
+const UP_NEXT_STACK_STORAGE_KEY = 'scaiom:up-next-stack-v1';
+const AUDIO_PLAYBACK_PREFS_STORAGE_KEY = 'scaiom:audio-playback-prefs-v1';
 const LYRIC_CONTENT_MODE_STORAGE_KEY = 'scaiom:lyric-content-mode';
 const DEFAULT_PLATFORM_STORAGE_KEY = 'scaiom:default-platform';
 const DUAL_PLATFORM_UNIFIED_STORAGE_KEY = 'scaiom:dual-platform-unified';
+const REDUCE_MOTION_STORAGE_KEY = 'scaiom:reduce-motion';
+const STAGE_BASS_PULSE_STORAGE_KEY = 'scaiom:stage-bass-pulse';
+const NETEASE_SCROBBLE_ENABLED_STORAGE_KEY = 'scaiom:netease-scrobble-enabled';
+
+const MAX_PERSISTED_PLAY_HISTORY = 100;
+const MAX_UP_NEXT_STACK = 50;
+
+// Per-track (`${platform}:${songId}`) monotonic mutation sequence counter so concurrent
+// or rapid double-click `toggleLike` requests never clobber newer likes or cross-platform IDs.
+const inFlightLikeSeq = new Map<string, number>();
+
+function sanitizePositiveLikeIds(ids: readonly number[]): number[] {
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    if (Number.isFinite(id) && id > 0 && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function loadNeteaseScrobbleEnabled(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    return (
+      window.localStorage.getItem(NETEASE_SCROBBLE_ENABLED_STORAGE_KEY) !==
+      'false'
+    );
+  } catch {
+    return true;
+  }
+}
+
+function saveNeteaseScrobbleEnabled(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      NETEASE_SCROBBLE_ENABLED_STORAGE_KEY,
+      enabled ? 'true' : 'false'
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function loadReduceMotion(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(REDUCE_MOTION_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function saveReduceMotion(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      REDUCE_MOTION_STORAGE_KEY,
+      enabled ? 'true' : 'false'
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function applyReduceMotionAttr(enabled: boolean): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.reduceMotion = enabled ? 'true' : 'false';
+}
+
+const initialReduceMotion = loadReduceMotion();
+applyReduceMotionAttr(initialReduceMotion);
+
+function loadStageBassPulseEnabled(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(STAGE_BASS_PULSE_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function saveStageBassPulseEnabled(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      STAGE_BASS_PULSE_STORAGE_KEY,
+      enabled ? 'true' : 'false'
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+const initialStageBassPulseEnabled = loadStageBassPulseEnabled();
 
 function loadDefaultPlatform(): MusicPlatform {
   if (typeof window === 'undefined') return 'qq';
@@ -83,7 +227,7 @@ function saveDualPlatformUnified(enabled: boolean): void {
 }
 
 /**
- * Unified cross-platform heart checker:
+ * Unified cross-platform heart checker (O(1) Set-backed via WeakMap cache):
  * - QQ songs strictly check `likedIds`
  * - NetEase songs strictly check `neteaseLikedIds`
  */
@@ -92,10 +236,81 @@ export function isSongLiked(
   likedIds: number[],
   neteaseLikedIds: number[]
 ): boolean {
-  if (!song) return false;
-  return resolvePlatform(song.platform) === 'netease'
-    ? neteaseLikedIds.includes(song.id)
-    : likedIds.includes(song.id);
+  return isSongLikedFast(song, likedIds, neteaseLikedIds);
+}
+
+interface StoredAudioPlaybackPrefs {
+  crossfadeSec?: number;
+  playbackRate?: number;
+  preservesPitch?: boolean;
+  sleepTimerKeepAmbient?: boolean;
+}
+
+export function clampCrossfadeSec(sec: number): number {
+  if (!Number.isFinite(sec)) return 0;
+  return Math.round(Math.max(0, Math.min(12, sec)));
+}
+
+export function clampPlaybackRate(rate: number): number {
+  if (!Number.isFinite(rate)) return 1;
+  return Math.round(Math.max(0.5, Math.min(2.0, rate)) * 20) / 20;
+}
+
+function loadAudioPlaybackPrefs(): {
+  crossfadeSec: number;
+  playbackRate: number;
+  preservesPitch: boolean;
+  sleepTimerKeepAmbient: boolean;
+} {
+  const fallback = {
+    crossfadeSec: 0,
+    playbackRate: 1,
+    preservesPitch: true,
+    sleepTimerKeepAmbient: false,
+  };
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const raw = window.localStorage.getItem(AUDIO_PLAYBACK_PREFS_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as StoredAudioPlaybackPrefs;
+    return {
+      crossfadeSec:
+        typeof parsed.crossfadeSec === 'number'
+          ? clampCrossfadeSec(parsed.crossfadeSec)
+          : fallback.crossfadeSec,
+      playbackRate:
+        typeof parsed.playbackRate === 'number'
+          ? clampPlaybackRate(parsed.playbackRate)
+          : fallback.playbackRate,
+      preservesPitch:
+        typeof parsed.preservesPitch === 'boolean'
+          ? parsed.preservesPitch
+          : fallback.preservesPitch,
+      sleepTimerKeepAmbient:
+        typeof parsed.sleepTimerKeepAmbient === 'boolean'
+          ? parsed.sleepTimerKeepAmbient
+          : fallback.sleepTimerKeepAmbient,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveAudioPlaybackPrefs(prefs: {
+  crossfadeSec: number;
+  playbackRate: number;
+  preservesPitch: boolean;
+  sleepTimerKeepAmbient: boolean;
+}): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      AUDIO_PLAYBACK_PREFS_STORAGE_KEY,
+      JSON.stringify(prefs)
+    );
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 function loadLyricContentMode(): LyricContentMode {
@@ -411,17 +626,42 @@ function saveSearchHistory(history: string[]): void {
 }
 const PLAYER_VISUAL_PREFS_STORAGE_KEY = 'scaiom:player-visual-prefs';
 
+export const DEFAULT_BG_INTENSITY = 0.78;
+const MIN_BG_INTENSITY = 0.1;
+const MAX_BG_INTENSITY = 1;
+
+export function clampBgIntensity(v: number): number {
+  if (!Number.isFinite(v)) return DEFAULT_BG_INTENSITY;
+  return (
+    Math.round(
+      Math.max(MIN_BG_INTENSITY, Math.min(MAX_BG_INTENSITY, v)) * 100
+    ) / 100
+  );
+}
+
 interface StoredPlayerVisualPrefs {
   playerStyle?: PlayerStyle;
   lyricStyle?: LyricStyle;
+  lyricMotionStyle?: LyricMotionStyle;
   lyricFontMode?: LyricFontMode;
   customLyricFont?: string;
   lyricFontScale?: number;
   depthBlurEnabled?: boolean;
+  depthBlurAmount?: number;
+  bgBlur?: number;
+  bgIntensity?: number;
 }
 
 const VALID_PLAYER_STYLES = new Set<PlayerStyle>(['editorial', 'apple', 'lyricify']);
 const VALID_LYRIC_STYLES = new Set<LyricStyle>(['apple-glow', 'amll-duet', 'editorial-bold']);
+const VALID_LYRIC_MOTION_STYLES = new Set<LyricMotionStyle>([
+  'amll-spring',
+  'silky-fluid',
+  'jelly-bounce',
+  'cinema-focus',
+  'kinetic-slide',
+  'ink-handwrite',
+]);
 
 function clampLyricFontScale(v: number): number {
   if (!Number.isFinite(v)) return 1;
@@ -431,24 +671,44 @@ function clampLyricFontScale(v: number): number {
 function loadPlayerVisualPrefs(): {
   playerStyle: PlayerStyle;
   lyricStyle: LyricStyle;
+  lyricMotionStyle: LyricMotionStyle;
   lyricFontMode: LyricFontMode;
   customLyricFont: string;
   lyricFontScale: number;
   depthBlurEnabled: boolean;
+  depthBlurAmount: number;
+  bgBlur: number;
+  bgIntensity: number;
 } {
   const fallback = {
     playerStyle: 'editorial' as PlayerStyle,
     lyricStyle: 'editorial-bold' as LyricStyle,
+    lyricMotionStyle: 'amll-spring' as LyricMotionStyle,
     lyricFontMode: 'preset' as LyricFontMode,
     customLyricFont: '',
     lyricFontScale: 1,
     depthBlurEnabled: true,
+    depthBlurAmount: DEFAULT_DEPTH_BLUR_AMOUNT,
+    bgBlur: DEFAULT_BG_BLUR,
+    bgIntensity: DEFAULT_BG_INTENSITY,
   };
   if (typeof window === 'undefined') return fallback;
   try {
     const raw = window.localStorage.getItem(PLAYER_VISUAL_PREFS_STORAGE_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as StoredPlayerVisualPrefs;
+    const parsedDepthBlurAmount =
+      typeof parsed.depthBlurAmount === 'number'
+        ? clampDepthBlurAmount(parsed.depthBlurAmount)
+        : fallback.depthBlurAmount;
+    const parsedDepthBlurEnabled =
+      typeof parsed.depthBlurEnabled === 'boolean'
+        ? parsed.depthBlurEnabled
+        : parsedDepthBlurAmount > 0;
+    const resolvedDepthBlurAmount =
+      parsedDepthBlurEnabled && parsedDepthBlurAmount <= 0
+        ? DEFAULT_DEPTH_BLUR_AMOUNT
+        : parsedDepthBlurAmount;
     return {
       playerStyle:
         parsed.playerStyle && VALID_PLAYER_STYLES.has(parsed.playerStyle)
@@ -458,6 +718,11 @@ function loadPlayerVisualPrefs(): {
         parsed.lyricStyle && VALID_LYRIC_STYLES.has(parsed.lyricStyle)
           ? parsed.lyricStyle
           : fallback.lyricStyle,
+      lyricMotionStyle:
+        parsed.lyricMotionStyle &&
+        VALID_LYRIC_MOTION_STYLES.has(parsed.lyricMotionStyle)
+          ? parsed.lyricMotionStyle
+          : fallback.lyricMotionStyle,
       lyricFontMode:
         parsed.lyricFontMode === 'custom' || parsed.lyricFontMode === 'preset'
           ? parsed.lyricFontMode
@@ -468,26 +733,183 @@ function loadPlayerVisualPrefs(): {
         typeof parsed.lyricFontScale === 'number'
           ? clampLyricFontScale(parsed.lyricFontScale)
           : fallback.lyricFontScale,
-      depthBlurEnabled:
-        typeof parsed.depthBlurEnabled === 'boolean'
-          ? parsed.depthBlurEnabled
-          : fallback.depthBlurEnabled,
+      depthBlurEnabled: parsedDepthBlurEnabled,
+      depthBlurAmount: resolvedDepthBlurAmount,
+      bgBlur:
+        typeof parsed.bgBlur === 'number'
+          ? clampBgBlur(parsed.bgBlur)
+          : fallback.bgBlur,
+      bgIntensity:
+        typeof parsed.bgIntensity === 'number'
+          ? clampBgIntensity(parsed.bgIntensity)
+          : fallback.bgIntensity,
     };
   } catch {
     return fallback;
   }
 }
 
+function buildStoredPlayerVisualPrefs(
+  s: Pick<
+    PlayerState,
+    | 'playerStyle'
+    | 'lyricStyle'
+    | 'lyricMotionStyle'
+    | 'lyricFontMode'
+    | 'customLyricFont'
+    | 'lyricFontScale'
+    | 'depthBlurEnabled'
+    | 'depthBlurAmount'
+    | 'bgBlur'
+    | 'bgIntensity'
+  >,
+  overrides?: Partial<StoredPlayerVisualPrefs>
+): StoredPlayerVisualPrefs {
+  return {
+    playerStyle: s.playerStyle,
+    lyricStyle: s.lyricStyle,
+    lyricMotionStyle: s.lyricMotionStyle,
+    lyricFontMode: s.lyricFontMode,
+    customLyricFont: s.customLyricFont,
+    lyricFontScale: s.lyricFontScale,
+    depthBlurEnabled: s.depthBlurEnabled,
+    depthBlurAmount: s.depthBlurAmount,
+    bgBlur: s.bgBlur,
+    bgIntensity: s.bgIntensity,
+    ...overrides,
+  };
+}
+
 function savePlayerVisualPrefs(prefs: StoredPlayerVisualPrefs): void {
-  if (typeof window === 'undefined') return;
+  scheduleIdleStorageWrite(PLAYER_VISUAL_PREFS_STORAGE_KEY, () =>
+    JSON.stringify(prefs)
+  );
+}
+
+const THEATER_PREFS_STORAGE_KEY = 'scaiom:theater-prefs';
+
+interface StoredTheaterPrefs {
+  stageMode?: StageMode | 'theater';
+  foliaTheme?: FoliaThemeId;
+  /** Legacy key migrated seamlessly */
+  theaterTheme?: string;
+  jizuraConfig?: Partial<JizuraStageConfig>;
+  foliaConfig?: Partial<FoliaStageConfig>;
+}
+
+const VALID_FOLIA_THEMES = new Set<FoliaThemeId>([
+  'folia-orbit',
+  'folia-fume',
+  'folia-lumiere',
+  'folia-cadenza',
+  'folia-partita',
+  'folia-arc',
+]);
+
+const VALID_FOLIA_LEVELS = new Set<FoliaAtmosphereLevel>([
+  'subtle',
+  'balanced',
+  'vivid',
+]);
+
+function clampJizuraBlend(v: number): number {
+  if (!Number.isFinite(v)) return 0.56;
+  return Math.round(Math.max(0.25, Math.min(0.8, v)) * 100) / 100;
+}
+
+function loadTheaterPrefs(): {
+  stageMode: StageMode;
+  foliaTheme: FoliaThemeId;
+  jizuraConfig: JizuraStageConfig;
+  foliaConfig: FoliaStageConfig;
+} {
+  const fallback = {
+    stageMode: 'classic' as StageMode,
+    foliaTheme: 'folia-orbit' as FoliaThemeId,
+    jizuraConfig: {
+      styleId: 'auto',
+      blendAlbumBackdrop: false,
+      backdropBlend: 0.56,
+      resolutionMode: '2k' as JizuraResolutionMode,
+      fpsMode: '60' as JizuraFpsMode,
+    },
+    foliaConfig: {
+      atmosphereLevel: 'balanced' as FoliaAtmosphereLevel,
+      showBackdropEcho: true,
+    },
+  };
+  if (typeof window === 'undefined') return fallback;
   try {
-    window.localStorage.setItem(
-      PLAYER_VISUAL_PREFS_STORAGE_KEY,
-      JSON.stringify(prefs)
-    );
+    const raw = window.localStorage.getItem(THEATER_PREFS_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as StoredTheaterPrefs;
+
+    // Migrate old 'theater' value seamlessly into 'folia' or 'jizura'
+    let stageMode: StageMode = 'classic';
+    if (parsed.stageMode === 'folia' || parsed.stageMode === 'jizura' || parsed.stageMode === 'classic') {
+      stageMode = parsed.stageMode;
+    } else if (parsed.stageMode === 'theater') {
+      stageMode =
+        parsed.theaterTheme && parsed.theaterTheme.startsWith('folia-')
+          ? 'folia'
+          : 'jizura';
+    }
+
+    const rawFolia = (parsed.foliaTheme ?? parsed.theaterTheme) as FoliaThemeId | undefined;
+    const foliaTheme: FoliaThemeId =
+      rawFolia && VALID_FOLIA_THEMES.has(rawFolia)
+        ? rawFolia
+        : fallback.foliaTheme;
+
+    const jc = parsed.jizuraConfig ?? {};
+    const fc = parsed.foliaConfig ?? {};
+    return {
+      stageMode,
+      foliaTheme,
+      jizuraConfig: {
+        styleId:
+          typeof jc.styleId === 'string' && jc.styleId.trim()
+            ? jc.styleId.trim()
+            : 'auto',
+        blendAlbumBackdrop: Boolean(jc.blendAlbumBackdrop),
+        backdropBlend:
+          typeof jc.backdropBlend === 'number'
+            ? clampJizuraBlend(jc.backdropBlend)
+            : fallback.jizuraConfig.backdropBlend,
+        resolutionMode:
+          jc.resolutionMode === '1080p' || jc.resolutionMode === '2k'
+            ? jc.resolutionMode
+            : fallback.jizuraConfig.resolutionMode,
+        fpsMode:
+          jc.fpsMode === '24' || jc.fpsMode === '60'
+            ? jc.fpsMode
+            : fallback.jizuraConfig.fpsMode,
+      },
+      foliaConfig: {
+        atmosphereLevel:
+          fc.atmosphereLevel && VALID_FOLIA_LEVELS.has(fc.atmosphereLevel)
+            ? fc.atmosphereLevel
+            : fallback.foliaConfig.atmosphereLevel,
+        showBackdropEcho:
+          typeof fc.showBackdropEcho === 'boolean'
+            ? fc.showBackdropEcho
+            : fallback.foliaConfig.showBackdropEcho,
+      },
+    };
   } catch {
-    // ignore storage quota errors
+    return fallback;
   }
+}
+
+function saveTheaterPrefs(prefs: {
+  stageMode: StageMode;
+  foliaTheme: FoliaThemeId;
+  jizuraConfig: JizuraStageConfig;
+  foliaConfig: FoliaStageConfig;
+}): void {
+  scheduleIdleStorageWrite(THEATER_PREFS_STORAGE_KEY, () =>
+    JSON.stringify(prefs)
+  );
 }
 
 function normalizeSidebarNavOrder(raw: unknown): SidebarNavId[] {
@@ -1010,13 +1432,17 @@ export interface PlayerState {
   activePlatform: MusicPlatform;
   defaultPlatform: MusicPlatform;
   dualPlatformUnified: boolean;
+  neteaseScrobbleEnabled: boolean;
 
   // Track & Queue
   currentSong: Song | null;
   queue: Song[];
   queueIndex: number;
+  upNextStack: Song[];
   playHistory: Song[];
   shuffleForwardStack: Song[];
+  plannedShuffleNextKey: string | null;
+  lastRemovedQueueItem: QueueRemoveUndoEntry | null;
 
   // Playback
   isPlaying: boolean;
@@ -1026,11 +1452,16 @@ export interface PlayerState {
   durationMs: number;
   seekRequestMs: number | null;
   seekNonce: number;
+  seamlessTransitionNonce: number;
+  seamlessTransitionSongKey: string | null;
   volume: number;
   isMuted: boolean;
   playMode: PlayMode;
   quality: PlayQuality;
   actualQuality: string;
+  crossfadeSec: number;
+  playbackRate: number;
+  preservesPitch: boolean;
   closeToTray: boolean;
 
   // Library & Auth (Dual Platform Isolated)
@@ -1045,6 +1476,7 @@ export interface PlayerState {
   // Sleep Timer (Quick Hub)
   sleepTimerEndAt: number | null;
   sleepTimerAfterCurrent: boolean;
+  sleepTimerKeepAmbient: boolean;
 
   // Navigation
   activePage: ActivePage;
@@ -1061,8 +1493,14 @@ export interface PlayerState {
   // Lyrics Stage & Visual Atmosphere
   lyricsOpen: boolean;
   lyricsLayout: LyricsLayout;
+  stageMode: StageMode;
+  foliaTheme: FoliaThemeId;
+  jizuraConfig: JizuraStageConfig;
+  foliaConfig: FoliaStageConfig;
+  jizuraRerollNonce: number;
   playerStyle: PlayerStyle;
   lyricStyle: LyricStyle;
+  lyricMotionStyle: LyricMotionStyle;
   lyricFontMode: LyricFontMode;
   customLyricFont: string;
   lyricFontScale: number;
@@ -1075,10 +1513,15 @@ export interface PlayerState {
   lyricContentMode: LyricContentMode;
   stylePickerOpen: boolean;
   lyricOffsetMs: number;
+  lyricAbLoop: { startMs: number; endMs: number; lineIndices: number[] } | null;
+  posterSeedLines: string[] | null;
   bgBlur: number;
   bgIntensity: number;
   depthBlurEnabled: boolean;
+  depthBlurAmount: number;
   themeMode: ThemeMode;
+  reduceMotion: boolean;
+  stageBassPulseEnabled: boolean;
   fftEnergy: number;
   accentPalette: [string, string, string, string];
   customWallpaper: CustomWallpaperConfig;
@@ -1104,18 +1547,31 @@ export interface PlayerState {
   setPlayMode: (mode: PlayMode) => void;
   setQuality: (quality: PlayQuality) => void;
   setActualQuality: (label: string) => void;
+  setCrossfadeSec: (sec: number) => void;
+  setPlaybackRate: (rate: number) => void;
+  setPreservesPitch: (preserve: boolean) => void;
   setCloseToTray: (enabled: boolean) => void;
   hydratePersistedPlayback: (session: PersistedPlaybackSession) => void;
   addToQueue: (song: Song) => void;
+  addManyToQueue: (songs: Song[]) => number;
+  reorderQueue: (fromIdx: number, toIdx: number) => void;
   playNext: (song: Song) => void;
+  removeFromUpNext: (songKey: string) => void;
+  clearUpNext: () => void;
   removeFromQueue: (songId: number, platform?: MusicPlatform) => void;
+  undoLastQueueRemove: () => boolean;
   clearQueue: () => void;
+  clearPlayHistory: () => void;
+  peekNextTrackForPreload: () => Song | null;
+  commitSeamlessTransition: (song: Song, actualQualityLabel?: string) => void;
 
   // Actions — Dual Platform
   setActivePlatform: (platform: MusicPlatform) => void;
   toggleActivePlatform: () => void;
   setDefaultPlatform: (platform: MusicPlatform) => void;
   setDualPlatformUnified: (enabled: boolean) => void;
+  setNeteaseScrobbleEnabled: (enabled: boolean) => void;
+  toggleNeteaseScrobbleEnabled: () => void;
 
   // Actions — Auth & Likes
   setUserProfile: (profile: UserProfile | null) => void;
@@ -1164,7 +1620,20 @@ export interface PlayerState {
   setLyricsLayout: (layout: LyricsLayout) => void;
   toggleLyricsLayout: () => void;
   setPlayerStyle: (style: PlayerStyle) => void;
+  setStageMode: (mode: StageMode) => void;
+  applyStageScenePreset: (cfg: StageScenePresetConfig) => void;
+  setFoliaTheme: (theme: FoliaThemeId) => void;
+  setJizuraStyleId: (styleId: string) => void;
+  toggleJizuraBlendBackdrop: () => void;
+  setJizuraBackdropBlend: (blend: number) => void;
+  setJizuraResolutionMode: (mode: JizuraResolutionMode) => void;
+  setJizuraFpsMode: (mode: JizuraFpsMode) => void;
+  rerollJizuraCut: () => void;
+  setFoliaAtmosphereLevel: (level: FoliaAtmosphereLevel) => void;
+  toggleFoliaBackdropEcho: () => void;
+  cycleFoliaTheme: () => void;
   setLyricStyle: (style: LyricStyle) => void;
+  setLyricMotionStyle: (style: LyricMotionStyle) => void;
   setLyricFontMode: (mode: LyricFontMode) => void;
   setCustomLyricFont: (font: string) => void;
   setLyricFontScale: (scale: number) => void;
@@ -1181,12 +1650,23 @@ export interface PlayerState {
   setStylePickerOpen: (open: boolean) => void;
   setLyricOffsetMs: (offsetMs: number) => void;
   adjustLyricOffsetMs: (deltaMs: number) => void;
+  setLyricAbLoop: (
+    loop: { startMs: number; endMs: number; lineIndices: number[] } | null
+  ) => void;
+  clearLyricAbLoop: () => void;
+  setPosterSeedLines: (lines: string[] | null) => void;
   setBgBlur: (blur: number) => void;
   setBgIntensity: (intensity: number) => void;
   setDepthBlurEnabled: (enabled: boolean) => void;
+  setDepthBlurAmount: (amount: number) => void;
+  adjustDepthBlurAmount: (delta: number) => void;
   toggleDepthBlur: () => void;
   setThemeMode: (mode: ThemeMode) => void;
   toggleThemeMode: () => void;
+  setReduceMotion: (enabled: boolean) => void;
+  toggleReduceMotion: () => void;
+  setStageBassPulseEnabled: (enabled: boolean) => void;
+  toggleStageBassPulse: () => void;
   setFftEnergy: (energy: number) => void;
   setAccentPalette: (palette: [string, string, string, string]) => void;
 
@@ -1211,14 +1691,102 @@ export interface PlayerState {
   // Actions — Sleep Timer
   setSleepTimerMinutes: (minutes: number | null) => void;
   setSleepTimerAfterCurrent: (enabled: boolean) => void;
+  setSleepTimerKeepAmbient: (keep: boolean) => void;
   clearSleepTimer: () => void;
 }
 
 const PLAY_MODE_ORDER: PlayMode[] = ['loop', 'shuffle', 'single', 'sequence'];
-const MAX_PLAY_HISTORY = 200;
+const MAX_PLAY_HISTORY = MAX_PERSISTED_PLAY_HISTORY;
 
 function isSameSong(a: Song | null | undefined, b: Song | null | undefined): boolean {
   return isSameTrack(a, b);
+}
+
+export interface TrackTransitionSeekPatch {
+  seekRequestMs: number | null;
+  seekNonce: number;
+}
+
+/**
+ * Resolve `seekRequestMs` & `seekNonce` for track transitions:
+ * - Cross-track transition (different track or initial track): emit `seekRequestMs: null`
+ *   and keep `seekNonce` unchanged so AudioEngine never rewinds the outgoing <audio>
+ *   during async stream fetch or interrupts an instant dual-deck handover.
+ * - Same-track replay (re-selecting current track / 1-track queue wrap): emit
+ *   `seekRequestMs: 0` and bump `seekNonce` so the already-loaded active deck rewinds to 0:00.
+ */
+export function resolveTrackTransitionSeek(
+  previousSong: Pick<Song, 'id' | 'mid' | 'platform'> | null | undefined,
+  nextSong: Pick<Song, 'id' | 'mid' | 'platform'> | null | undefined,
+  currentSeekNonce: number
+): TrackTransitionSeekPatch {
+  if (previousSong && nextSong && isSameTrack(previousSong, nextSong)) {
+    return {
+      seekRequestMs: 0,
+      seekNonce: currentSeekNonce + 1,
+    };
+  }
+  return {
+    seekRequestMs: null,
+    seekNonce: currentSeekNonce,
+  };
+}
+
+function loadPersistedPlayHistory(): Song[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(PLAY_HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const valid = parsed.filter(isValidPersistedSong);
+    return valid.length > MAX_PLAY_HISTORY
+      ? valid.slice(valid.length - MAX_PLAY_HISTORY)
+      : valid;
+  } catch {
+    return [];
+  }
+}
+
+function savePersistedPlayHistory(history: Song[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const trimmed =
+      history.length > MAX_PLAY_HISTORY
+        ? history.slice(history.length - MAX_PLAY_HISTORY)
+        : history;
+    window.localStorage.setItem(
+      PLAY_HISTORY_STORAGE_KEY,
+      JSON.stringify(trimmed)
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function loadPersistedUpNextStack(): Song[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(UP_NEXT_STACK_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(isValidPersistedSong).slice(0, MAX_UP_NEXT_STACK);
+  } catch {
+    return [];
+  }
+}
+
+function savePersistedUpNextStack(stack: Song[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      UP_NEXT_STACK_STORAGE_KEY,
+      JSON.stringify(stack.slice(0, MAX_UP_NEXT_STACK))
+    );
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 function pushPlayHistory(history: Song[], song: Song | null): Song[] {
@@ -1226,12 +1794,18 @@ function pushPlayHistory(history: Song[], song: Song | null): Song[] {
   const last = history[history.length - 1];
   if (isSameSong(last, song)) return history;
   const next = [...history, song];
-  return next.length > MAX_PLAY_HISTORY
-    ? next.slice(next.length - MAX_PLAY_HISTORY)
-    : next;
+  const trimmed =
+    next.length > MAX_PLAY_HISTORY
+      ? next.slice(next.length - MAX_PLAY_HISTORY)
+      : next;
+  savePersistedPlayHistory(trimmed);
+  return trimmed;
 }
 
 const restoredPlayback = loadPlaybackSessionFromStorage();
+const initialPlayHistory = loadPersistedPlayHistory();
+const initialUpNextStack = loadPersistedUpNextStack();
+const initialAudioPlaybackPrefs = loadAudioPlaybackPrefs();
 const initialSong =
   restoredPlayback && (restoredPlayback.currentSong || restoredPlayback.queue.length > 0)
     ? restoredPlayback.currentSong
@@ -1251,9 +1825,11 @@ const initialQueueIndex =
 const initialTimeMs = restoredPlayback?.currentTimeMs ?? 0;
 const initialDurationMs = initialSong?.durationMs ?? 0;
 const initialVisualPrefs = loadPlayerVisualPrefs();
+const initialTheaterPrefs = loadTheaterPrefs();
 const initialCustomWallpaper = loadCustomWallpaperMetaFromStorage();
 const initialDefaultPlatform = loadDefaultPlatform();
 const initialDualPlatformUnified = loadDualPlatformUnified();
+const initialNeteaseScrobbleEnabled = loadNeteaseScrobbleEnabled();
 
 playbackClock.currentTimeMs = initialTimeMs;
 playbackClock.durationMs = initialDurationMs;
@@ -1263,12 +1839,16 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   activePlatform: initialDefaultPlatform,
   defaultPlatform: initialDefaultPlatform,
   dualPlatformUnified: initialDualPlatformUnified,
+  neteaseScrobbleEnabled: initialNeteaseScrobbleEnabled,
 
   currentSong: initialSong,
   queue: initialQueue,
   queueIndex: initialQueueIndex,
-  playHistory: [],
+  upNextStack: initialUpNextStack,
+  playHistory: initialPlayHistory,
   shuffleForwardStack: [],
+  plannedShuffleNextKey: null,
+  lastRemovedQueueItem: null,
 
   isPlaying: false,
   isLoadingAudio: false,
@@ -1277,11 +1857,16 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   durationMs: initialDurationMs,
   seekRequestMs: null,
   seekNonce: 0,
+  seamlessTransitionNonce: 0,
+  seamlessTransitionSongKey: null,
   volume: restoredPlayback?.volume ?? 0.78,
   isMuted: restoredPlayback?.isMuted ?? false,
   playMode: restoredPlayback?.playMode ?? 'loop',
   quality: restoredPlayback?.quality ?? 'sq',
   actualQuality: 'FLAC SQ',
+  crossfadeSec: initialAudioPlaybackPrefs.crossfadeSec,
+  playbackRate: initialAudioPlaybackPrefs.playbackRate,
+  preservesPitch: initialAudioPlaybackPrefs.preservesPitch,
   closeToTray: restoredPlayback?.closeToTray ?? true,
 
   likedIds: isTauriRuntime() ? [] : [1001, 1002, 1003, 1004, 1005, 1007, 1009, 1010],
@@ -1294,6 +1879,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
   sleepTimerEndAt: null,
   sleepTimerAfterCurrent: false,
+  sleepTimerKeepAmbient: initialAudioPlaybackPrefs.sleepTimerKeepAmbient,
 
   activePage: 'home',
   activePlaylistId: null,
@@ -1317,8 +1903,14 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
   lyricsOpen: false,
   lyricsLayout: 'split',
+  stageMode: initialTheaterPrefs.stageMode,
+  foliaTheme: initialTheaterPrefs.foliaTheme,
+  jizuraConfig: initialTheaterPrefs.jizuraConfig,
+  foliaConfig: initialTheaterPrefs.foliaConfig,
+  jizuraRerollNonce: 0,
   playerStyle: initialVisualPrefs.playerStyle,
   lyricStyle: initialVisualPrefs.lyricStyle,
+  lyricMotionStyle: initialVisualPrefs.lyricMotionStyle,
   lyricFontMode: initialVisualPrefs.lyricFontMode,
   customLyricFont: initialVisualPrefs.customLyricFont,
   lyricFontScale: initialVisualPrefs.lyricFontScale,
@@ -1330,11 +1922,16 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   showRoma: false,
   lyricContentMode: loadLyricContentMode(),
   stylePickerOpen: false,
-  lyricOffsetMs: 0,
-  bgBlur: 68,
-  bgIntensity: 0.78,
+  lyricOffsetMs: getSongLyricOffsetMs(getSongLyricOffsetKey(initialSong)),
+  lyricAbLoop: null,
+  posterSeedLines: null,
+  bgBlur: initialVisualPrefs.bgBlur,
+  bgIntensity: initialVisualPrefs.bgIntensity,
   depthBlurEnabled: initialVisualPrefs.depthBlurEnabled,
+  depthBlurAmount: initialVisualPrefs.depthBlurAmount,
   themeMode: 'dark',
+  reduceMotion: initialReduceMotion,
+  stageBassPulseEnabled: initialStageBassPulseEnabled,
   fftEnergy: 0,
   accentPalette: ['#2d1e48', '#e377a6', '#7cb8f7', '#ffd0e2'],
   customWallpaper: initialCustomWallpaper,
@@ -1342,15 +1939,40 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
   playSong: (song, newQueue) => {
     const state = get();
-    let queue = newQueue && newQueue.length > 0 ? [...newQueue] : [...state.queue];
+    const hasExplicitQueue = Boolean(newQueue && newQueue.length > 0);
+    let queue = hasExplicitQueue ? [...(newQueue ?? [])] : [...state.queue];
     let idx = queue.findIndex((item) => isSameSong(item, song));
     if (idx === -1) {
-      queue = [song, ...queue];
-      idx = 0;
+      if (
+        !hasExplicitQueue &&
+        queue.length > 0 &&
+        state.queueIndex >= 0 &&
+        state.queueIndex < queue.length
+      ) {
+        // Splice single-track plays cleanly right after the currently playing track
+        // instead of replacing or jumping to the top of the user's existing playlist
+        idx = state.queueIndex + 1;
+        queue.splice(idx, 0, song);
+      } else {
+        queue = [song, ...queue];
+        idx = 0;
+      }
+    }
+    const { upNextStack: nextUpNext } = removeFromUpNextStack(
+      state.upNextStack,
+      song
+    );
+    if (nextUpNext !== state.upNextStack) {
+      savePersistedUpNextStack(nextUpNext);
     }
     const nextHistory = isSameSong(state.currentSong, song)
       ? state.playHistory
       : pushPlayHistory(state.playHistory, state.currentSong);
+    const seekPatch = resolveTrackTransitionSeek(
+      state.currentSong,
+      song,
+      state.seekNonce
+    );
     playbackClock.currentTimeMs = 0;
     playbackClock.durationMs = song.durationMs;
     playbackClock.isPlaying = true;
@@ -1358,15 +1980,18 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       currentSong: song,
       queue,
       queueIndex: idx,
+      upNextStack: nextUpNext,
       playHistory: nextHistory,
       shuffleForwardStack: [],
+      plannedShuffleNextKey: null,
+      seamlessTransitionSongKey: null,
       isPlaying: true,
       audioError: null,
       currentTimeMs: 0,
       durationMs: song.durationMs,
-      seekRequestMs: 0,
-      seekNonce: state.seekNonce + 1,
-      lyricOffsetMs: 0,
+      ...seekPatch,
+      lyricOffsetMs: getSongLyricOffsetMs(getSongLyricOffsetKey(song)),
+      lyricAbLoop: null,
     });
   },
 
@@ -1390,23 +2015,37 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const nextHistory = isSameSong(state.currentSong, song)
       ? state.playHistory
       : pushPlayHistory(state.playHistory, state.currentSong);
+    if (state.upNextStack.length > 0) {
+      savePersistedUpNextStack([]);
+    }
     playbackClock.currentTimeMs = 0;
     playbackClock.durationMs = song.durationMs;
     playbackClock.isPlaying = true;
-    set((s) => ({
-      currentSong: song,
-      queue: [...songs],
-      queueIndex: clampedIdx,
-      playHistory: nextHistory,
-      shuffleForwardStack: [],
-      isPlaying: true,
-      audioError: null,
-      currentTimeMs: 0,
-      durationMs: song.durationMs,
-      seekRequestMs: 0,
-      seekNonce: s.seekNonce + 1,
-      lyricOffsetMs: 0,
-    }));
+    set((s) => {
+      const seekPatch = resolveTrackTransitionSeek(
+        s.currentSong,
+        song,
+        s.seekNonce
+      );
+      return {
+        currentSong: song,
+        queue: [...songs],
+        queueIndex: clampedIdx,
+        upNextStack: [],
+        playHistory: nextHistory,
+        shuffleForwardStack: [],
+        plannedShuffleNextKey: null,
+        lastRemovedQueueItem: null,
+        seamlessTransitionSongKey: null,
+        isPlaying: true,
+        audioError: null,
+        currentTimeMs: 0,
+        durationMs: song.durationMs,
+        ...seekPatch,
+        lyricOffsetMs: getSongLyricOffsetMs(getSongLyricOffsetKey(song)),
+        lyricAbLoop: null,
+      };
+    });
   },
 
   togglePlay: () => {
@@ -1429,130 +2068,199 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   setAudioError: (error) => set({ audioError: error }),
 
   nextTrack: (manual = false) => {
+    const state = get();
     const {
       currentSong,
       queue,
       queueIndex,
       playMode,
+      upNextStack,
       playHistory,
       shuffleForwardStack,
+      plannedShuffleNextKey,
       seekNonce,
-    } = get();
-    if (queue.length === 0) return;
+    } = state;
+    if (queue.length === 0 && upNextStack.length === 0) return;
 
-    if (playMode === 'single' && !manual) {
+    const resolved = resolveNextTrackCandidate({
+      currentSong,
+      queue,
+      queueIndex,
+      playMode,
+      upNextStack,
+      shuffleForwardStack,
+      playHistory,
+      plannedShuffleNextKey,
+      manual,
+    });
+
+    if (resolved.source === 'end' || !resolved.song) {
+      playbackClock.isPlaying = false;
+      set({
+        isPlaying: false,
+        plannedShuffleNextKey: null,
+        seekRequestMs: null,
+      });
+      return;
+    }
+
+    if (resolved.source === 'single-repeat') {
       playbackClock.currentTimeMs = 0;
       set({
         currentTimeMs: 0,
         seekRequestMs: 0,
         seekNonce: seekNonce + 1,
         isPlaying: true,
+        seamlessTransitionSongKey: null,
       });
       return;
     }
 
+    const nextSong = resolved.song;
     const nextHistory = pushPlayHistory(playHistory, currentSong);
 
-    if (playMode === 'shuffle') {
-      // If user stepped back via prevTrack in shuffle mode, step forward through saved tracks first
-      const remainingForward = [...shuffleForwardStack];
-      while (remainingForward.length > 0) {
-        const candidate = remainingForward.pop()!;
-        if (isSameSong(candidate, currentSong)) continue;
-        const foundIdx = queue.findIndex((item) => isSameSong(item, candidate));
-        const nextQueue = foundIdx === -1 ? [candidate, ...queue] : queue;
-        const resolvedIdx = foundIdx === -1 ? 0 : foundIdx;
-        playbackClock.currentTimeMs = 0;
-        playbackClock.durationMs = candidate.durationMs;
-        playbackClock.isPlaying = true;
-        set({
-          currentSong: candidate,
-          queue: nextQueue,
-          queueIndex: resolvedIdx,
-          playHistory: nextHistory,
-          shuffleForwardStack: remainingForward,
-          currentTimeMs: 0,
-          durationMs: candidate.durationMs,
-          isPlaying: true,
-          audioError: null,
-          seekRequestMs: 0,
-          seekNonce: seekNonce + 1,
-          lyricOffsetMs: 0,
-        });
-        return;
-      }
+    let nextQueue = queue;
+    let nextQueueIdx = resolved.queueIndex;
+    // Purge any stale self-referential `currentSong` entry skipped in `upNextStack`
+    let nextUpNext = currentSong
+      ? removeFromUpNextStack(upNextStack, currentSong).upNextStack
+      : upNextStack;
 
-      // Pick a fresh random track, avoiding the current track and recent history when possible
-      let nextIdx = queueIndex;
-      if (queue.length > 1) {
-        const recentWindow = Math.min(8, Math.max(0, queue.length - 2));
-        const recentKeys = new Set(
-          nextHistory
-            .slice(-recentWindow)
-            .map((s) => getSongUniqueKey(s))
-        );
-        const candidates: number[] = [];
-        for (let i = 0; i < queue.length; i++) {
-          if (i === queueIndex) continue;
-          const key = getSongUniqueKey(queue[i]);
-          if (!recentKeys.has(key)) candidates.push(i);
-        }
-        if (candidates.length > 0) {
-          nextIdx = candidates[Math.floor(Math.random() * candidates.length)];
-        } else {
-          do {
-            nextIdx = Math.floor(Math.random() * queue.length);
-          } while (nextIdx === queueIndex);
-        }
+    if (resolved.source === 'up-next') {
+      nextUpNext = removeFromUpNextStack(nextUpNext, nextSong).upNextStack;
+      if (nextUpNext !== upNextStack) {
+        savePersistedUpNextStack(nextUpNext);
       }
-
-      const nextSong = queue[nextIdx];
-      playbackClock.currentTimeMs = 0;
-      playbackClock.durationMs = nextSong.durationMs;
-      playbackClock.isPlaying = true;
-      set({
-        currentSong: nextSong,
-        queueIndex: nextIdx,
-        playHistory: nextHistory,
-        shuffleForwardStack: [],
-        currentTimeMs: 0,
-        durationMs: nextSong.durationMs,
-        isPlaying: true,
-        audioError: null,
-        seekRequestMs: 0,
-        seekNonce: seekNonce + 1,
-        lyricOffsetMs: 0,
-      });
-      return;
+      if (nextQueueIdx === -1) {
+        nextQueue = queue.slice();
+        const insertAt = Math.min(Math.max(0, queueIndex + 1), nextQueue.length);
+        nextQueue.splice(insertAt, 0, nextSong);
+        nextQueueIdx = insertAt;
+      }
+    } else {
+      if (nextUpNext !== upNextStack) {
+        savePersistedUpNextStack(nextUpNext);
+      }
+      if (resolved.source === 'shuffle-forward' && nextQueueIdx === -1) {
+        nextQueue = [nextSong, ...queue];
+        nextQueueIdx = 0;
+      }
     }
 
-    let nextIdx = queueIndex + 1;
-    if (nextIdx >= queue.length) {
-      if (playMode === 'sequence' && !manual) {
-        playbackClock.isPlaying = false;
-        set({ isPlaying: false });
-        return;
-      }
-      nextIdx = 0;
-    }
+    const { shuffleForwardStack: nextForward } = consumeShuffleForwardTarget(
+      shuffleForwardStack,
+      nextSong,
+      resolved.source === 'up-next'
+    );
 
-    const nextSong = queue[nextIdx];
+    const seekPatch = resolveTrackTransitionSeek(currentSong, nextSong, seekNonce);
     playbackClock.currentTimeMs = 0;
     playbackClock.durationMs = nextSong.durationMs;
     playbackClock.isPlaying = true;
     set({
       currentSong: nextSong,
-      queueIndex: nextIdx,
+      queue: nextQueue,
+      queueIndex: nextQueueIdx,
+      upNextStack: nextUpNext,
       playHistory: nextHistory,
-      shuffleForwardStack: [],
+      shuffleForwardStack: nextForward,
+      plannedShuffleNextKey: null,
+      seamlessTransitionSongKey: null,
       currentTimeMs: 0,
       durationMs: nextSong.durationMs,
       isPlaying: true,
       audioError: null,
-      seekRequestMs: 0,
-      seekNonce: seekNonce + 1,
-      lyricOffsetMs: 0,
+      ...seekPatch,
+      lyricOffsetMs: getSongLyricOffsetMs(getSongLyricOffsetKey(nextSong)),
+      lyricAbLoop: null,
     });
+  },
+
+  peekNextTrackForPreload: () => {
+    const state = get();
+    const resolved = resolveNextTrackCandidate({
+      currentSong: state.currentSong,
+      queue: state.queue,
+      queueIndex: state.queueIndex,
+      playMode: state.playMode,
+      upNextStack: state.upNextStack,
+      shuffleForwardStack: state.shuffleForwardStack,
+      playHistory: state.playHistory,
+      plannedShuffleNextKey: state.plannedShuffleNextKey,
+      manual: false,
+    });
+
+    if (
+      !resolved.song ||
+      resolved.source === 'end' ||
+      resolved.source === 'single-repeat'
+    ) {
+      return null;
+    }
+
+    if (resolved.source === 'shuffle-fresh') {
+      const nextKey = getSongUniqueKey(resolved.song);
+      if (state.plannedShuffleNextKey !== nextKey) {
+        set({ plannedShuffleNextKey: nextKey });
+      }
+    }
+
+    return resolved.song;
+  },
+
+  commitSeamlessTransition: (song, actualQualityLabel) => {
+    const state = get();
+    const nextHistory = pushPlayHistory(state.playHistory, state.currentSong);
+
+    const removedUp = removeFromUpNextStack(state.upNextStack, song);
+    const cleanedUp = state.currentSong
+      ? removeFromUpNextStack(removedUp.upNextStack, state.currentSong)
+      : removedUp;
+    const nextUpNext = cleanedUp.upNextStack;
+    if (nextUpNext !== state.upNextStack) {
+      savePersistedUpNextStack(nextUpNext);
+    }
+
+    const wasFromUpNext = removedUp.removedIndex !== -1;
+    const { shuffleForwardStack: nextForward } = consumeShuffleForwardTarget(
+      state.shuffleForwardStack,
+      song,
+      wasFromUpNext
+    );
+
+    let nextQueue = state.queue;
+    let nextQueueIdx = state.queue.findIndex((item) => isSameSong(item, song));
+    if (nextQueueIdx === -1) {
+      nextQueue = state.queue.slice();
+      const insertAt = Math.min(Math.max(0, state.queueIndex + 1), nextQueue.length);
+      nextQueue.splice(insertAt, 0, song);
+      nextQueueIdx = insertAt;
+    }
+
+    playbackClock.currentTimeMs = 0;
+    playbackClock.durationMs = song.durationMs;
+    playbackClock.isPlaying = true;
+
+    set((s) => ({
+      currentSong: song,
+      queue: nextQueue,
+      queueIndex: nextQueueIdx,
+      upNextStack: nextUpNext,
+      playHistory: nextHistory,
+      shuffleForwardStack: nextForward,
+      plannedShuffleNextKey: null,
+      seamlessTransitionSongKey: getSongUniqueKey(song),
+      seamlessTransitionNonce: s.seamlessTransitionNonce + 1,
+      currentTimeMs: 0,
+      durationMs: song.durationMs,
+      isPlaying: true,
+      isLoadingAudio: false,
+      audioError: null,
+      seekRequestMs: null,
+      actualQuality: actualQualityLabel ?? s.actualQuality,
+      lyricOffsetMs: getSongLyricOffsetMs(getSongLyricOffsetKey(song)),
+      lyricAbLoop: null,
+    }));
   },
 
   prevTrack: () => {
@@ -1581,12 +2289,18 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       }
 
       if (prevSong) {
+        savePersistedPlayHistory(remainingHistory);
         const nextForward = currentSong
           ? [...shuffleForwardStack, currentSong].slice(-MAX_PLAY_HISTORY)
           : shuffleForwardStack;
         const foundIdx = queue.findIndex((item) => isSameSong(item, prevSong));
         const nextQueue = foundIdx === -1 ? [prevSong, ...queue] : queue;
         const resolvedIdx = foundIdx === -1 ? 0 : foundIdx;
+        const seekPatch = resolveTrackTransitionSeek(
+          currentSong,
+          prevSong,
+          seekNonce
+        );
         playbackClock.currentTimeMs = 0;
         playbackClock.durationMs = prevSong.durationMs;
         playbackClock.isPlaying = true;
@@ -1596,13 +2310,15 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
           queueIndex: resolvedIdx,
           playHistory: remainingHistory,
           shuffleForwardStack: nextForward,
+          plannedShuffleNextKey: null,
+          seamlessTransitionSongKey: null,
           currentTimeMs: 0,
           durationMs: prevSong.durationMs,
           isPlaying: true,
           audioError: null,
-          seekRequestMs: 0,
-          seekNonce: seekNonce + 1,
-          lyricOffsetMs: 0,
+          ...seekPatch,
+          lyricOffsetMs: getSongLyricOffsetMs(getSongLyricOffsetKey(prevSong)),
+          lyricAbLoop: null,
         });
         return;
       }
@@ -1610,19 +2326,26 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
     const prevIdx = (queueIndex - 1 + queue.length) % queue.length;
     const prevSong = queue[prevIdx];
+    const seekPatch = resolveTrackTransitionSeek(
+      currentSong,
+      prevSong,
+      seekNonce
+    );
     playbackClock.currentTimeMs = 0;
     playbackClock.durationMs = prevSong.durationMs;
     playbackClock.isPlaying = true;
     set({
       currentSong: prevSong,
       queueIndex: prevIdx,
+      plannedShuffleNextKey: null,
+      seamlessTransitionSongKey: null,
       currentTimeMs: 0,
       durationMs: prevSong.durationMs,
       isPlaying: true,
       audioError: null,
-      seekRequestMs: 0,
-      seekNonce: seekNonce + 1,
-      lyricOffsetMs: 0,
+      ...seekPatch,
+      lyricOffsetMs: getSongLyricOffsetMs(getSongLyricOffsetKey(prevSong)),
+      lyricAbLoop: null,
     });
   },
 
@@ -1660,10 +2383,10 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     set((s) => {
       const idx = PLAY_MODE_ORDER.indexOf(s.playMode);
       const next = PLAY_MODE_ORDER[(idx + 1) % PLAY_MODE_ORDER.length];
-      return { playMode: next };
+      return { playMode: next, plannedShuffleNextKey: null };
     }),
 
-  setPlayMode: (mode) => set({ playMode: mode }),
+  setPlayMode: (mode) => set({ playMode: mode, plannedShuffleNextKey: null }),
 
   setQuality: (quality) => {
     set({ quality: normalizePlayQuality(quality) });
@@ -1671,6 +2394,42 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   setActualQuality: (label) => set({ actualQuality: label }),
+
+  setCrossfadeSec: (sec) => {
+    const crossfadeSec = clampCrossfadeSec(sec);
+    const s = get();
+    saveAudioPlaybackPrefs({
+      crossfadeSec,
+      playbackRate: s.playbackRate,
+      preservesPitch: s.preservesPitch,
+      sleepTimerKeepAmbient: s.sleepTimerKeepAmbient,
+    });
+    set({ crossfadeSec });
+  },
+
+  setPlaybackRate: (rate) => {
+    const playbackRate = clampPlaybackRate(rate);
+    const s = get();
+    saveAudioPlaybackPrefs({
+      crossfadeSec: s.crossfadeSec,
+      playbackRate,
+      preservesPitch: s.preservesPitch,
+      sleepTimerKeepAmbient: s.sleepTimerKeepAmbient,
+    });
+    set({ playbackRate });
+  },
+
+  setPreservesPitch: (preserve) => {
+    const preservesPitch = Boolean(preserve);
+    const s = get();
+    saveAudioPlaybackPrefs({
+      crossfadeSec: s.crossfadeSec,
+      playbackRate: s.playbackRate,
+      preservesPitch,
+      sleepTimerKeepAmbient: s.sleepTimerKeepAmbient,
+    });
+    set({ preservesPitch });
+  },
 
   setCloseToTray: (enabled) => {
     set({ closeToTray: enabled });
@@ -1713,6 +2472,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       closeToTray: normalized.closeToTray,
       isPlaying: false,
       audioError: null,
+      seekRequestMs: null,
+      lyricOffsetMs: getSongLyricOffsetMs(getSongLyricOffsetKey(nextSong)),
+      lyricAbLoop: null,
     });
     writePlaybackSessionToLocalStorage(
       buildPlaybackSnapshotFromState(get())
@@ -1727,22 +2489,78 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       if (s.queue.some((item) => isSameSong(item, song))) {
         return s;
       }
-      return { queue: [...s.queue, song] };
+      return { queue: [...s.queue, song], plannedShuffleNextKey: null };
+    }),
+
+  addManyToQueue: (songs) => {
+    if (!songs || songs.length === 0) return 0;
+    let addedCount = 0;
+    set((s) => {
+      const merged = mergeUniqueSongsToQueue(s.queue, songs);
+      addedCount = merged.addedCount;
+      if (merged.addedCount === 0) return s;
+      return {
+        queue: merged.queue,
+        plannedShuffleNextKey: null,
+      };
+    });
+    return addedCount;
+  },
+
+  reorderQueue: (fromIdx, toIdx) =>
+    set((s) => {
+      const reordered = reorderQueueState(s.queue, s.queueIndex, fromIdx, toIdx);
+      if (!reordered.changed) return s;
+      return {
+        queue: reordered.queue,
+        queueIndex: reordered.queueIndex,
+        plannedShuffleNextKey: null,
+      };
     }),
 
   playNext: (song) =>
     set((s) => {
+      if (isSameSong(s.currentSong, song)) return s;
+      const nextUpNext = pushToUpNextStack(s.upNextStack, song, MAX_UP_NEXT_STACK);
+      savePersistedUpNextStack(nextUpNext);
+
       const filtered = s.queue.filter((item) => !isSameSong(item, song));
-      const insertAt = Math.min(s.queueIndex + 1, filtered.length);
-      filtered.splice(insertAt, 0, song);
+      const curIdx = s.currentSong
+        ? filtered.findIndex((item) => isSameSong(item, s.currentSong))
+        : -1;
+      const insertAt = curIdx >= 0 ? curIdx + 1 : Math.min(s.queueIndex + 1, filtered.length);
+      filtered.splice(Math.max(0, insertAt), 0, song);
       const newCurrentIdx = s.currentSong
         ? Math.max(
             0,
             filtered.findIndex((item) => isSameSong(item, s.currentSong))
           )
         : 0;
-      return { queue: filtered, queueIndex: newCurrentIdx };
+      return {
+        queue: filtered,
+        queueIndex: newCurrentIdx,
+        upNextStack: nextUpNext,
+        plannedShuffleNextKey: null,
+      };
     }),
+
+  removeFromUpNext: (songKey) =>
+    set((s) => {
+      const nextUpNext = s.upNextStack.filter(
+        (item) => getSongUniqueKey(item) !== songKey
+      );
+      if (nextUpNext.length === s.upNextStack.length) return s;
+      savePersistedUpNextStack(nextUpNext);
+      return {
+        upNextStack: nextUpNext,
+        plannedShuffleNextKey: null,
+      };
+    }),
+
+  clearUpNext: () => {
+    savePersistedUpNextStack([]);
+    set({ upNextStack: [], plannedShuffleNextKey: null });
+  },
 
   removeFromQueue: (songId, platform) =>
     set((s) => {
@@ -1751,14 +2569,44 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         (platform === undefined || resolvePlatform(item.platform) === platform);
       const idx = s.queue.findIndex(matchesTarget);
       if (idx === -1) return s;
+      const removedSong = s.queue[idx];
+      const upNextRemoved = removeFromUpNextStack(s.upNextStack, removedSong);
+      if (upNextRemoved.upNextStack !== s.upNextStack) {
+        savePersistedUpNextStack(upNextRemoved.upNextStack);
+      }
+      const forwardRemoved = removeFromShuffleForwardStack(
+        s.shuffleForwardStack,
+        removedSong
+      );
+      const nextForwardStack = forwardRemoved.shuffleForwardStack.some(matchesTarget)
+        ? forwardRemoved.shuffleForwardStack.filter((item) => !matchesTarget(item))
+        : forwardRemoved.shuffleForwardStack;
+
+      const undoEntry: QueueRemoveUndoEntry = {
+        song: removedSong,
+        index: idx,
+        wasInUpNext: upNextRemoved.removedIndex !== -1,
+        upNextIndex: Math.max(0, upNextRemoved.removedIndex),
+        wasInShuffleForward: forwardRemoved.removedIndex !== -1,
+        shuffleForwardIndex: Math.max(0, forwardRemoved.removedIndex),
+        removedAt: Date.now(),
+      };
+
       const nextQueue = s.queue.filter((_, i) => i !== idx);
       if (nextQueue.length === 0) {
         playbackClock.isPlaying = false;
         return {
           queue: [],
           queueIndex: -1,
+          upNextStack: upNextRemoved.upNextStack,
+          shuffleForwardStack: nextForwardStack,
+          lastRemovedQueueItem: undoEntry,
+          plannedShuffleNextKey: null,
           currentSong: null,
           isPlaying: false,
+          seekRequestMs: null,
+          lyricOffsetMs: 0,
+          lyricAbLoop: null,
         };
       }
       if (idx === s.queueIndex) {
@@ -1769,23 +2617,72 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
         return {
           queue: nextQueue,
           queueIndex: nextIdx,
+          upNextStack: upNextRemoved.upNextStack,
+          shuffleForwardStack: nextForwardStack,
+          lastRemovedQueueItem: undoEntry,
+          plannedShuffleNextKey: null,
+          seamlessTransitionSongKey: null,
           currentSong: nextSong,
           currentTimeMs: 0,
           durationMs: nextSong.durationMs,
+          seekRequestMs: null,
+          lyricOffsetMs: getSongLyricOffsetMs(getSongLyricOffsetKey(nextSong)),
+          lyricAbLoop: null,
         };
       }
       return {
         queue: nextQueue,
         queueIndex: idx < s.queueIndex ? s.queueIndex - 1 : s.queueIndex,
+        upNextStack: upNextRemoved.upNextStack,
+        shuffleForwardStack: nextForwardStack,
+        lastRemovedQueueItem: undoEntry,
+        plannedShuffleNextKey: null,
       };
     }),
 
+  undoLastQueueRemove: () => {
+    const state = get();
+    const undo = state.lastRemovedQueueItem;
+    if (!undo) return false;
+    const restored = restoreQueueUndoState({
+      queue: state.queue,
+      queueIndex: state.queueIndex,
+      currentSong: state.currentSong,
+      upNextStack: state.upNextStack,
+      shuffleForwardStack: state.shuffleForwardStack,
+      undo,
+    });
+    if (restored.upNextStack !== state.upNextStack) {
+      savePersistedUpNextStack(restored.upNextStack);
+    }
+    set({
+      queue: restored.queue,
+      queueIndex: restored.queueIndex,
+      currentSong: restored.currentSong,
+      upNextStack: restored.upNextStack,
+      shuffleForwardStack: restored.shuffleForwardStack,
+      lastRemovedQueueItem: null,
+      plannedShuffleNextKey: null,
+    });
+    return true;
+  },
+
   clearQueue: () => {
     const { currentSong } = get();
+    savePersistedUpNextStack([]);
     set({
       queue: currentSong ? [currentSong] : [],
       queueIndex: currentSong ? 0 : -1,
+      upNextStack: [],
+      shuffleForwardStack: [],
+      plannedShuffleNextKey: null,
+      lastRemovedQueueItem: null,
     });
+  },
+
+  clearPlayHistory: () => {
+    savePersistedPlayHistory([]);
+    set({ playHistory: [], shuffleForwardStack: [] });
   },
 
   setActivePlatform: (platform) => set({ activePlatform: resolvePlatform(platform) }),
@@ -1831,50 +2728,87 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
   setQueueDrawerOpen: (open) => set({ queueDrawerOpen: open }),
 
-  setLikedIds: (ids) => set({ likedIds: ids }),
+  setLikedIds: (ids) => set({ likedIds: sanitizePositiveLikeIds(ids) }),
 
-  setNeteaseLikedIds: (ids) => set({ neteaseLikedIds: ids }),
+  setNeteaseLikedIds: (ids) =>
+    set({ neteaseLikedIds: sanitizePositiveLikeIds(ids) }),
 
   toggleLike: async (song) => {
-    const platform = resolvePlatform(song.platform);
-    if (platform === 'netease') {
-      const { neteaseLikedIds } = get();
-      const currentlyLiked = neteaseLikedIds.includes(song.id);
-      const nextLiked = !currentlyLiked;
-      set({
-        neteaseLikedIds: nextLiked
-          ? [...neteaseLikedIds, song.id]
-          : neteaseLikedIds.filter((id) => id !== song.id),
-      });
-      try {
-        await catalogToggleLike(song.id, song.mid, nextLiked, 'netease');
-      } catch {
-        set({ neteaseLikedIds });
-      }
+    if (!isLikeableSong(song)) {
       return;
     }
+    const platform = resolvePlatform(song.platform);
+    const songId = song.id;
+    const mutationKey = `${platform}:${songId}`;
+    const seq = (inFlightLikeSeq.get(mutationKey) ?? 0) + 1;
+    inFlightLikeSeq.set(mutationKey, seq);
 
-    const { likedIds } = get();
-    const currentlyLiked = likedIds.includes(song.id);
-    const nextLiked = !currentlyLiked;
-    // Optimistic update
-    set({
-      likedIds: nextLiked
-        ? [...likedIds, song.id]
-        : likedIds.filter((id) => id !== song.id),
-    });
+    const applyIncrementalLike = (targetLiked: boolean) => {
+      set((s) => {
+        if (platform === 'netease') {
+          const currentlyHas = isTrackIdLikedFast(
+            songId,
+            'netease',
+            s.likedIds,
+            s.neteaseLikedIds
+          );
+          if (currentlyHas === targetLiked) return s;
+          return {
+            neteaseLikedIds: targetLiked
+              ? [...s.neteaseLikedIds, songId]
+              : s.neteaseLikedIds.filter((id) => id !== songId),
+          };
+        }
+        const currentlyHas = isTrackIdLikedFast(
+          songId,
+          'qq',
+          s.likedIds,
+          s.neteaseLikedIds
+        );
+        if (currentlyHas === targetLiked) return s;
+        return {
+          likedIds: targetLiked
+            ? [...s.likedIds, songId]
+            : s.likedIds.filter((id) => id !== songId),
+        };
+      });
+    };
+
+    const snapshot = get();
+    const prevLiked = isTrackIdLikedFast(
+      songId,
+      platform,
+      snapshot.likedIds,
+      snapshot.neteaseLikedIds
+    );
+    const desiredLiked = !prevLiked;
+    applyIncrementalLike(desiredLiked);
+
     try {
-      await catalogToggleLike(song.id, song.mid, nextLiked, 'qq');
+      const actualLiked = await catalogToggleLike(
+        songId,
+        song.mid,
+        desiredLiked,
+        platform
+      );
+      if (inFlightLikeSeq.get(mutationKey) === seq) {
+        inFlightLikeSeq.delete(mutationKey);
+        if (typeof actualLiked === 'boolean') {
+          applyIncrementalLike(actualLiked);
+        }
+      }
     } catch {
-      // Revert on failure
-      set({ likedIds });
+      if (inFlightLikeSeq.get(mutationKey) === seq) {
+        inFlightLikeSeq.delete(mutationKey);
+        applyIncrementalLike(prevLiked);
+      }
     }
   },
 
-  isLiked: (songId, platform = 'qq') =>
-    resolvePlatform(platform) === 'netease'
-      ? get().neteaseLikedIds.includes(songId)
-      : get().likedIds.includes(songId),
+  isLiked: (songId, platform = 'qq') => {
+    const s = get();
+    return isTrackIdLikedFast(songId, platform, s.likedIds, s.neteaseLikedIds);
+  },
 
   setActivePage: (page) =>
     set((s) => {
@@ -2239,15 +3173,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
 
   setPlayerStyle: (playerStyle) =>
     set((s) => {
-      const next: StoredPlayerVisualPrefs = {
-        playerStyle,
-        lyricStyle: s.lyricStyle,
-        lyricFontMode: s.lyricFontMode,
-        customLyricFont: s.customLyricFont,
-        lyricFontScale: s.lyricFontScale,
-        depthBlurEnabled: s.depthBlurEnabled,
-      };
-      savePlayerVisualPrefs(next);
+      savePlayerVisualPrefs(
+        buildStoredPlayerVisualPrefs(s, { playerStyle })
+      );
       return {
         playerStyle,
         // Keep legacy layout flag coherent for editorial / lyricify
@@ -2255,63 +3183,234 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       };
     }),
 
+  setStageMode: (stageMode) =>
+    set((s) => {
+      const resolved: StageMode =
+        stageMode === 'folia' || stageMode === 'jizura' ? stageMode : 'classic';
+      if (s.stageMode === resolved) return s;
+      saveTheaterPrefs({
+        stageMode: resolved,
+        foliaTheme: s.foliaTheme,
+        jizuraConfig: s.jizuraConfig,
+        foliaConfig: s.foliaConfig,
+      });
+      return { stageMode: resolved };
+    }),
+
+  applyStageScenePreset: (cfg) =>
+    set((s) => {
+      const tx = computeStageScenePresetPatch(s, cfg);
+      if (!tx.changed || !tx.patch) {
+        return s;
+      }
+      const nextState = { ...s, ...tx.patch };
+      if (tx.visualChanged) {
+        savePlayerVisualPrefs(buildStoredPlayerVisualPrefs(nextState));
+      }
+      if (tx.theaterChanged) {
+        saveTheaterPrefs({
+          stageMode: nextState.stageMode,
+          foliaTheme: nextState.foliaTheme,
+          jizuraConfig: nextState.jizuraConfig,
+          foliaConfig: nextState.foliaConfig,
+        });
+      }
+      return tx.patch;
+    }),
+
+  setFoliaTheme: (foliaTheme) =>
+    set((s) => {
+      const resolved: FoliaThemeId = VALID_FOLIA_THEMES.has(foliaTheme)
+        ? foliaTheme
+        : 'folia-orbit';
+      saveTheaterPrefs({
+        stageMode: s.stageMode,
+        foliaTheme: resolved,
+        jizuraConfig: s.jizuraConfig,
+        foliaConfig: s.foliaConfig,
+      });
+      return { foliaTheme: resolved };
+    }),
+
+  setJizuraStyleId: (styleId) =>
+    set((s) => {
+      const nextCfg: JizuraStageConfig = {
+        ...s.jizuraConfig,
+        styleId: styleId.trim() || 'auto',
+      };
+      saveTheaterPrefs({
+        stageMode: s.stageMode,
+        foliaTheme: s.foliaTheme,
+        jizuraConfig: nextCfg,
+        foliaConfig: s.foliaConfig,
+      });
+      return { jizuraConfig: nextCfg };
+    }),
+
+  toggleJizuraBlendBackdrop: () =>
+    set((s) => {
+      const nextCfg: JizuraStageConfig = {
+        ...s.jizuraConfig,
+        blendAlbumBackdrop: !s.jizuraConfig.blendAlbumBackdrop,
+      };
+      saveTheaterPrefs({
+        stageMode: s.stageMode,
+        foliaTheme: s.foliaTheme,
+        jizuraConfig: nextCfg,
+        foliaConfig: s.foliaConfig,
+      });
+      return { jizuraConfig: nextCfg };
+    }),
+
+  setJizuraBackdropBlend: (blend) =>
+    set((s) => {
+      const nextCfg: JizuraStageConfig = {
+        ...s.jizuraConfig,
+        backdropBlend: clampJizuraBlend(blend),
+      };
+      saveTheaterPrefs({
+        stageMode: s.stageMode,
+        foliaTheme: s.foliaTheme,
+        jizuraConfig: nextCfg,
+        foliaConfig: s.foliaConfig,
+      });
+      return { jizuraConfig: nextCfg };
+    }),
+
+  setJizuraResolutionMode: (resolutionMode) =>
+    set((s) => {
+      const nextCfg: JizuraStageConfig = {
+        ...s.jizuraConfig,
+        resolutionMode: resolutionMode === '1080p' ? '1080p' : '2k',
+      };
+      saveTheaterPrefs({
+        stageMode: s.stageMode,
+        foliaTheme: s.foliaTheme,
+        jizuraConfig: nextCfg,
+        foliaConfig: s.foliaConfig,
+      });
+      return { jizuraConfig: nextCfg };
+    }),
+
+  setJizuraFpsMode: (fpsMode) =>
+    set((s) => {
+      const nextCfg: JizuraStageConfig = {
+        ...s.jizuraConfig,
+        fpsMode: fpsMode === '24' ? '24' : '60',
+      };
+      saveTheaterPrefs({
+        stageMode: s.stageMode,
+        foliaTheme: s.foliaTheme,
+        jizuraConfig: nextCfg,
+        foliaConfig: s.foliaConfig,
+      });
+      return { jizuraConfig: nextCfg };
+    }),
+
+  rerollJizuraCut: () =>
+    set((s) => ({ jizuraRerollNonce: s.jizuraRerollNonce + 1 })),
+
+  setFoliaAtmosphereLevel: (level) =>
+    set((s) => {
+      const resolved: FoliaAtmosphereLevel = VALID_FOLIA_LEVELS.has(level)
+        ? level
+        : 'balanced';
+      const nextFolia: FoliaStageConfig = {
+        ...s.foliaConfig,
+        atmosphereLevel: resolved,
+      };
+      saveTheaterPrefs({
+        stageMode: s.stageMode,
+        foliaTheme: s.foliaTheme,
+        jizuraConfig: s.jizuraConfig,
+        foliaConfig: nextFolia,
+      });
+      return { foliaConfig: nextFolia };
+    }),
+
+  toggleFoliaBackdropEcho: () =>
+    set((s) => {
+      const nextFolia: FoliaStageConfig = {
+        ...s.foliaConfig,
+        showBackdropEcho: !s.foliaConfig.showBackdropEcho,
+      };
+      saveTheaterPrefs({
+        stageMode: s.stageMode,
+        foliaTheme: s.foliaTheme,
+        jizuraConfig: s.jizuraConfig,
+        foliaConfig: nextFolia,
+      });
+      return { foliaConfig: nextFolia };
+    }),
+
+  cycleFoliaTheme: () =>
+    set((s) => {
+      const order: FoliaThemeId[] = [
+        'folia-orbit',
+        'folia-fume',
+        'folia-lumiere',
+        'folia-cadenza',
+        'folia-partita',
+        'folia-arc',
+      ];
+      const idx = order.indexOf(s.foliaTheme);
+      const next = order[(idx + 1) % order.length];
+      saveTheaterPrefs({
+        stageMode: s.stageMode,
+        foliaTheme: next,
+        jizuraConfig: s.jizuraConfig,
+        foliaConfig: s.foliaConfig,
+      });
+      return { foliaTheme: next };
+    }),
+
   setLyricStyle: (lyricStyle) =>
     set((s) => {
-      const next: StoredPlayerVisualPrefs = {
-        playerStyle: s.playerStyle,
-        lyricStyle,
-        lyricFontMode: s.lyricFontMode,
-        customLyricFont: s.customLyricFont,
-        lyricFontScale: s.lyricFontScale,
-        depthBlurEnabled: s.depthBlurEnabled,
-      };
-      savePlayerVisualPrefs(next);
+      savePlayerVisualPrefs(buildStoredPlayerVisualPrefs(s, { lyricStyle }));
       return {
         lyricStyle,
       };
     }),
 
+  setLyricMotionStyle: (lyricMotionStyle) =>
+    set((s) => {
+      const resolved = VALID_LYRIC_MOTION_STYLES.has(lyricMotionStyle)
+        ? lyricMotionStyle
+        : 'amll-spring';
+      savePlayerVisualPrefs(
+        buildStoredPlayerVisualPrefs(s, { lyricMotionStyle: resolved })
+      );
+      return {
+        lyricMotionStyle: resolved,
+      };
+    }),
+
   setLyricFontMode: (lyricFontMode) =>
     set((s) => {
-      const next: StoredPlayerVisualPrefs = {
-        playerStyle: s.playerStyle,
-        lyricStyle: s.lyricStyle,
-        lyricFontMode,
-        customLyricFont: s.customLyricFont,
-        lyricFontScale: s.lyricFontScale,
-        depthBlurEnabled: s.depthBlurEnabled,
-      };
-      savePlayerVisualPrefs(next);
+      savePlayerVisualPrefs(
+        buildStoredPlayerVisualPrefs(s, { lyricFontMode })
+      );
       return { lyricFontMode };
     }),
 
   setCustomLyricFont: (customLyricFont) =>
     set((s) => {
       const nextMode: LyricFontMode = customLyricFont.trim() ? 'custom' : 'preset';
-      const next: StoredPlayerVisualPrefs = {
-        playerStyle: s.playerStyle,
-        lyricStyle: s.lyricStyle,
-        lyricFontMode: nextMode,
-        customLyricFont,
-        lyricFontScale: s.lyricFontScale,
-        depthBlurEnabled: s.depthBlurEnabled,
-      };
-      savePlayerVisualPrefs(next);
+      savePlayerVisualPrefs(
+        buildStoredPlayerVisualPrefs(s, {
+          lyricFontMode: nextMode,
+          customLyricFont,
+        })
+      );
       return { customLyricFont, lyricFontMode: nextMode };
     }),
 
   setLyricFontScale: (scale) =>
     set((s) => {
       const lyricFontScale = clampLyricFontScale(scale);
-      const next: StoredPlayerVisualPrefs = {
-        playerStyle: s.playerStyle,
-        lyricStyle: s.lyricStyle,
-        lyricFontMode: s.lyricFontMode,
-        customLyricFont: s.customLyricFont,
-        lyricFontScale,
-        depthBlurEnabled: s.depthBlurEnabled,
-      };
-      savePlayerVisualPrefs(next);
+      savePlayerVisualPrefs(
+        buildStoredPlayerVisualPrefs(s, { lyricFontScale })
+      );
       return { lyricFontScale };
     }),
 
@@ -2366,30 +3465,112 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   setStylePickerOpen: (open) => set({ stylePickerOpen: open }),
 
   setLyricOffsetMs: (offsetMs) =>
-    set({ lyricOffsetMs: Math.max(-5000, Math.min(5000, offsetMs)) }),
+    set((s) => {
+      const clamped = clampLyricOffsetMs(offsetMs);
+      setSongLyricOffsetMs(getSongLyricOffsetKey(s.currentSong), clamped);
+      return { lyricOffsetMs: clamped };
+    }),
 
   adjustLyricOffsetMs: (deltaMs) =>
-    set((s) => ({
-      lyricOffsetMs: Math.max(-5000, Math.min(5000, s.lyricOffsetMs + deltaMs)),
-    })),
+    set((s) => {
+      const clamped = clampLyricOffsetMs(s.lyricOffsetMs + deltaMs);
+      setSongLyricOffsetMs(getSongLyricOffsetKey(s.currentSong), clamped);
+      return { lyricOffsetMs: clamped };
+    }),
 
-  setBgBlur: (blur) => set({ bgBlur: Math.max(16, Math.min(120, blur)) }),
+  setLyricAbLoop: (loop) =>
+    set(() => {
+      if (
+        !loop ||
+        !Number.isFinite(loop.startMs) ||
+        !Number.isFinite(loop.endMs) ||
+        loop.endMs <= loop.startMs
+      ) {
+        return { lyricAbLoop: null };
+      }
+      const uniqueIndices = Array.from(
+        new Set(
+          loop.lineIndices.filter((n) => Number.isInteger(n) && n >= 0)
+        )
+      ).sort((a, b) => a - b);
+      return {
+        lyricAbLoop: {
+          startMs: Math.max(0, Math.round(loop.startMs)),
+          endMs: Math.max(100, Math.round(loop.endMs)),
+          lineIndices: uniqueIndices,
+        },
+      };
+    }),
+
+  clearLyricAbLoop: () => set({ lyricAbLoop: null }),
+
+  setPosterSeedLines: (lines) =>
+    set(() => {
+      if (!lines || lines.length === 0) {
+        return { posterSeedLines: null };
+      }
+      const cleaned = lines
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .slice(0, 6);
+      return { posterSeedLines: cleaned.length > 0 ? cleaned : null };
+    }),
+
+  setBgBlur: (blur) =>
+    set((s) => {
+      const bgBlur = clampBgBlur(blur);
+      savePlayerVisualPrefs(buildStoredPlayerVisualPrefs(s, { bgBlur }));
+      return { bgBlur };
+    }),
 
   setBgIntensity: (intensity) =>
-    set({ bgIntensity: Math.max(0.1, Math.min(1, intensity)) }),
+    set((s) => {
+      const bgIntensity = clampBgIntensity(intensity);
+      savePlayerVisualPrefs(
+        buildStoredPlayerVisualPrefs(s, { bgIntensity })
+      );
+      return { bgIntensity };
+    }),
 
   setDepthBlurEnabled: (depthBlurEnabled) =>
     set((s) => {
-      savePlayerVisualPrefs({
-        playerStyle: s.playerStyle,
-        lyricStyle: s.lyricStyle,
-        lyricFontMode: s.lyricFontMode,
-        customLyricFont: s.customLyricFont,
-        lyricFontScale: s.lyricFontScale,
-        depthBlurEnabled,
-      });
-      return { depthBlurEnabled };
+      const nextAmount =
+        depthBlurEnabled && s.depthBlurAmount <= 0
+          ? DEFAULT_DEPTH_BLUR_AMOUNT
+          : s.depthBlurAmount;
+      savePlayerVisualPrefs(
+        buildStoredPlayerVisualPrefs(s, {
+          depthBlurEnabled,
+          depthBlurAmount: nextAmount,
+        })
+      );
+      return { depthBlurEnabled, depthBlurAmount: nextAmount };
     }),
+
+  setDepthBlurAmount: (amount) =>
+    set((s) => {
+      const nextAmount = clampDepthBlurAmount(amount);
+      const nextEnabled = nextAmount > 0;
+      savePlayerVisualPrefs(
+        buildStoredPlayerVisualPrefs(s, {
+          depthBlurEnabled: nextEnabled,
+          depthBlurAmount: nextAmount,
+        })
+      );
+      return {
+        depthBlurAmount: nextAmount,
+        depthBlurEnabled: nextEnabled,
+      };
+    }),
+
+  adjustDepthBlurAmount: (delta) => {
+    const state = get();
+    const effective = resolveEffectiveDepthBlurAmount(
+      state.depthBlurEnabled,
+      state.depthBlurAmount
+    );
+    state.setDepthBlurAmount(effective + delta);
+  },
 
   toggleDepthBlur: () => {
     const next = !get().depthBlurEnabled;
@@ -2406,6 +3587,37 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
   toggleThemeMode: () => {
     const next: ThemeMode = get().themeMode === 'dark' ? 'light' : 'dark';
     get().setThemeMode(next);
+  },
+
+  setReduceMotion: (enabled) => {
+    const normalized = Boolean(enabled);
+    saveReduceMotion(normalized);
+    applyReduceMotionAttr(normalized);
+    set({ reduceMotion: normalized });
+  },
+
+  toggleReduceMotion: () => {
+    get().setReduceMotion(!get().reduceMotion);
+  },
+
+  setStageBassPulseEnabled: (enabled) => {
+    const normalized = Boolean(enabled);
+    saveStageBassPulseEnabled(normalized);
+    set({ stageBassPulseEnabled: normalized });
+  },
+
+  toggleStageBassPulse: () => {
+    get().setStageBassPulseEnabled(!get().stageBassPulseEnabled);
+  },
+
+  setNeteaseScrobbleEnabled: (enabled) => {
+    const normalized = Boolean(enabled);
+    saveNeteaseScrobbleEnabled(normalized);
+    set({ neteaseScrobbleEnabled: normalized });
+  },
+
+  toggleNeteaseScrobbleEnabled: () => {
+    get().setNeteaseScrobbleEnabled(!get().neteaseScrobbleEnabled);
   },
 
   setFftEnergy: (energy) => {
@@ -2675,6 +3887,18 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       sleepTimerAfterCurrent: enabled,
       sleepTimerEndAt: enabled ? null : get().sleepTimerEndAt,
     }),
+
+  setSleepTimerKeepAmbient: (keep) => {
+    const sleepTimerKeepAmbient = Boolean(keep);
+    const s = get();
+    saveAudioPlaybackPrefs({
+      crossfadeSec: s.crossfadeSec,
+      playbackRate: s.playbackRate,
+      preservesPitch: s.preservesPitch,
+      sleepTimerKeepAmbient,
+    });
+    set({ sleepTimerKeepAmbient });
+  },
 
   clearSleepTimer: () =>
     set({ sleepTimerEndAt: null, sleepTimerAfterCurrent: false }),

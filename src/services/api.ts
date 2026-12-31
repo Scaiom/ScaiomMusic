@@ -15,6 +15,12 @@ import type {
   ArtistDetail,
   ArtistRef,
   ArtistSongsPage,
+  CloudArchiveSnapshot,
+  CloudSyncConfigInput,
+  CloudSyncConfigView,
+  CloudSyncPullResult,
+  CloudSyncPushResult,
+  CloudSyncTestResult,
   CommentItem,
   DiscoverCategory,
   DiscoverFeed,
@@ -36,7 +42,208 @@ import type {
   ToplistSummary,
   UserProfile,
 } from '../types/music';
-import { resolvePlatform } from '../types/music';
+import { isLocalTrackMid, resolvePlatform } from '../types/music';
+import {
+  normalizeAndUpgradeCoverUrl,
+  normalizeCoverUrl,
+} from './artwork';
+export { isLocalTrackMid };
+
+// ---------------------------------------------------------------------------
+// Local Music Library Types
+// ---------------------------------------------------------------------------
+
+export interface LocalLibraryFolder {
+  path: string;
+  addedAtMs: number;
+  trackCount: number;
+  lastScannedAtMs: number;
+}
+
+export interface LocalLibraryTrack {
+  id: string;
+  path: string;
+  fileName: string;
+  folderPath: string;
+  title: string;
+  artist: string;
+  album: string;
+  durationMs: number;
+  format: string;
+  bitrateKbps?: number;
+  sampleRateHz?: number;
+  fileSize: number;
+  modifiedMs: number;
+  hasEmbeddedCover: boolean;
+  coverFilePath?: string;
+  coverUrl?: string;
+  lrcPath?: string;
+  hasEmbeddedLyrics: boolean;
+}
+
+export interface LocalLibrarySnapshot {
+  folders: LocalLibraryFolder[];
+  tracks: LocalLibraryTrack[];
+  totalTracks: number;
+  totalBytes: number;
+  losslessCount: number;
+  updatedAtMs: number;
+}
+
+export interface LocalResolvedStream {
+  url: string;
+  token: string;
+  path: string;
+  quality: string;
+  format: string;
+  isPreview: boolean;
+  title: string;
+  artist: string;
+  album: string;
+  durationMs: number;
+  coverUrl?: string;
+  hasLocalLyrics: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Restart Local Track Metadata Registry (path + title/artist lookup)
+// ---------------------------------------------------------------------------
+
+interface LocalTrackRegistryEntry {
+  path: string;
+  title: string;
+  artist: string;
+  updatedAt: number;
+}
+
+const LOCAL_TRACK_INDEX_STORAGE_KEY = 'scaiom.localTrackIndex.v1';
+const LOCAL_TRACK_INDEX_MAX = 600;
+let localTrackRegistryCache: Record<string, LocalTrackRegistryEntry> | null =
+  null;
+
+function loadLocalTrackRegistry(): Record<string, LocalTrackRegistryEntry> {
+  if (localTrackRegistryCache) return localTrackRegistryCache;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(LOCAL_TRACK_INDEX_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<
+          string,
+          LocalTrackRegistryEntry
+        >;
+        if (parsed && typeof parsed === 'object') {
+          localTrackRegistryCache = parsed;
+          return localTrackRegistryCache;
+        }
+      }
+    }
+  } catch {
+    // ignore storage quota/parse errors
+  }
+  localTrackRegistryCache = {};
+  return localTrackRegistryCache;
+}
+
+function saveLocalTrackRegistry(
+  map: Record<string, LocalTrackRegistryEntry>
+): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const keys = Object.keys(map);
+    if (keys.length > LOCAL_TRACK_INDEX_MAX) {
+      keys.sort((a, b) => (map[b]?.updatedAt ?? 0) - (map[a]?.updatedAt ?? 0));
+      const trimmed: Record<string, LocalTrackRegistryEntry> = {};
+      for (const k of keys.slice(0, LOCAL_TRACK_INDEX_MAX)) {
+        trimmed[k] = map[k];
+      }
+      localTrackRegistryCache = trimmed;
+      window.localStorage.setItem(
+        LOCAL_TRACK_INDEX_STORAGE_KEY,
+        JSON.stringify(trimmed)
+      );
+      return;
+    }
+    window.localStorage.setItem(
+      LOCAL_TRACK_INDEX_STORAGE_KEY,
+      JSON.stringify(map)
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function registerLocalTrackMeta(
+  songMid: string,
+  meta: { path: string; title?: string; artist?: string }
+): void {
+  const cleanMid = (songMid ?? '').trim();
+  const cleanPath = (meta.path ?? '').trim();
+  if (!cleanMid || !cleanPath) return;
+  const reg = loadLocalTrackRegistry();
+  const prev = reg[cleanMid];
+  const nextTitle = (meta.title ?? '').trim() || prev?.title || '';
+  const nextArtist = (meta.artist ?? '').trim() || prev?.artist || '';
+  if (
+    prev &&
+    prev.path === cleanPath &&
+    prev.title === nextTitle &&
+    prev.artist === nextArtist
+  ) {
+    return;
+  }
+  reg[cleanMid] = {
+    path: cleanPath,
+    title: nextTitle,
+    artist: nextArtist,
+    updatedAt: Date.now(),
+  };
+  saveLocalTrackRegistry(reg);
+}
+
+export function lookupLocalTrackMeta(
+  songMid: string,
+  mediaMid?: string
+): { path: string; title: string; artist: string } | null {
+  const cleanMid = (songMid ?? '').trim();
+  const cleanMedia = (mediaMid ?? '').trim();
+  const reg = loadLocalTrackRegistry();
+  const hit = cleanMid ? reg[cleanMid] : undefined;
+
+  if (cleanMedia.startsWith('local-path:')) {
+    const path = cleanMedia.slice('local-path:'.length).trim();
+    if (path) {
+      return {
+        path,
+        title: hit?.title || '',
+        artist: hit?.artist || '',
+      };
+    }
+  }
+  if (hit && hit.path) {
+    return {
+      path: hit.path,
+      title: hit.title || '',
+      artist: hit.artist || '',
+    };
+  }
+  return null;
+}
+
+// `isLocalTrackMid` is imported and re-exported from `../types/music` above.
+
+export function buildStableLocalTrackId(path: string): string {
+  const normalized = path.trim().replace(/\//g, '\\').toLowerCase();
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < normalized.length; i++) {
+    const c = normalized.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 16777619);
+    h2 = Math.imul(h2 ^ (c + i), 2246822519);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0)
+    .toString(16)
+    .padStart(8, '0')}`;
+}
 
 /**
  * Detect whether the app is running inside a Tauri 2 desktop webview.
@@ -2772,12 +2979,18 @@ function getOrCreateDemoAudioUrl(songMid: string): string {
 // Response Normalizers (Defensive bridge between Rust camelCase & TS types)
 // ---------------------------------------------------------------------------
 
+function normalizeCatalogCover(rawUrl?: string | null, minSize = 300): string {
+  if (!rawUrl) return '';
+  return normalizeAndUpgradeCoverUrl(rawUrl, minSize);
+}
+
 function normalizeArtistRef(
   raw: ArtistRef,
   defaultPlatform: MusicPlatform = 'qq'
 ): ArtistRef {
   return {
     ...raw,
+    avatar: raw.avatar ? normalizeCoverUrl(raw.avatar) : raw.avatar,
     platform: raw.platform ?? defaultPlatform,
   };
 }
@@ -2794,9 +3007,24 @@ function normalizeSong(
     raw.artistText && raw.artistText.trim().length > 0
       ? raw.artistText
       : artists.map((a) => a.name).join(' / ') || '未知歌手';
+  const normalizedAlbumCover = normalizeCatalogCover(raw.album?.coverUrl, 500);
+  const normalizedCover =
+    normalizeCatalogCover(raw.coverUrl, 500) ||
+    normalizedAlbumCover ||
+    COVERS.plMidnight;
   const album = raw.album
-    ? { ...raw.album, platform: raw.album.platform ?? platform }
-    : { id: 0, mid: '', name: '单曲', coverUrl: raw.coverUrl, platform };
+    ? {
+        ...raw.album,
+        coverUrl: normalizedAlbumCover || normalizedCover,
+        platform: raw.album.platform ?? platform,
+      }
+    : {
+        id: 0,
+        mid: '',
+        name: '单曲',
+        coverUrl: normalizedCover,
+        platform,
+      };
 
   return {
     ...raw,
@@ -2804,7 +3032,7 @@ function normalizeSong(
     artists,
     artistText,
     album,
-    coverUrl: raw.coverUrl || raw.album?.coverUrl || COVERS.plMidnight,
+    coverUrl: normalizedCover,
     durationMs: Number.isFinite(raw.durationMs) ? raw.durationMs : 0,
   };
 }
@@ -2815,6 +3043,7 @@ function normalizePlaylistSummary(
 ): PlaylistSummary {
   return {
     ...raw,
+    coverUrl: normalizeCatalogCover(raw.coverUrl, 500) || raw.coverUrl,
     platform: resolvePlatform(raw.platform ?? defaultPlatform),
   };
 }
@@ -2826,6 +3055,7 @@ function normalizeAlbumSummary(
   const platform = resolvePlatform(raw.platform ?? defaultPlatform);
   return {
     ...raw,
+    coverUrl: normalizeCatalogCover(raw.coverUrl, 500) || raw.coverUrl,
     platform,
     songs: Array.isArray(raw.songs)
       ? raw.songs.map((s) => normalizeSong(s, platform))
@@ -2839,8 +3069,14 @@ function normalizeToplistSummary(
 ): ToplistSummary {
   return {
     ...raw,
+    coverUrl: normalizeCatalogCover(raw.coverUrl, 500) || raw.coverUrl,
     platform: resolvePlatform(raw.platform ?? defaultPlatform),
-    tracks: Array.isArray(raw.tracks) ? raw.tracks : [],
+    tracks: Array.isArray(raw.tracks)
+      ? raw.tracks.map((t) => ({
+          ...t,
+          coverUrl: t.coverUrl ? normalizeCatalogCover(t.coverUrl, 300) : t.coverUrl,
+        }))
+      : [],
   };
 }
 
@@ -3290,7 +3526,17 @@ export async function catalogGetHome(
         newAlbums: mock.newAlbums.map((a) => normalizeAlbumSummary(a, platform)),
       };
     },
-    { ttlMs: SWR_TTL.home, force: options?.force }
+    {
+      ttlMs: SWR_TTL.home,
+      force: options?.force,
+      shouldCache: (data) =>
+        Boolean(data) &&
+        (data.dailySongs?.length ?? 0) +
+          (data.recommendPlaylists?.length ?? 0) +
+          (data.newAlbums?.length ?? 0) +
+          (data.fmSongs?.length ?? 0) >
+          0,
+    }
   );
 
   // Sync derived daily playlist cache only when home cache wasn't invalidated in-flight
@@ -3322,14 +3568,17 @@ export async function catalogRefreshRecommendPlaylists(
     const items = rawItems.map((p) =>
       normalizePlaylistSummary(p, resolvedPlatform)
     );
-    const prevHome = peekHomeCache(resolvedPlatform);
-    invalidateCache(key);
-    if (prevHome && items.length > 0) {
-      setCache(
-        key,
-        { ...prevHome, recommendPlaylists: items },
-        SWR_TTL.home
-      );
+    if (items.length > 0) {
+      const prevHome = peekHomeCache(resolvedPlatform);
+      if (prevHome) {
+        setCache(
+          key,
+          { ...prevHome, recommendPlaylists: items },
+          SWR_TTL.home
+        );
+      } else {
+        invalidateCache(key, { keepStale: true });
+      }
     }
     return items;
   }
@@ -3346,14 +3595,17 @@ export async function catalogRefreshRecommendPlaylists(
   const rotated = [...pool.slice(shift), ...pool.slice(0, shift)].map((p) =>
     normalizePlaylistSummary(p, resolvedPlatform)
   );
-  const prevHome = peekHomeCache(resolvedPlatform);
-  invalidateCache(key);
-  if (prevHome && rotated.length > 0) {
-    setCache(
-      key,
-      { ...prevHome, recommendPlaylists: rotated },
-      SWR_TTL.home
-    );
+  if (rotated.length > 0) {
+    const prevHome = peekHomeCache(resolvedPlatform);
+    if (prevHome) {
+      setCache(
+        key,
+        { ...prevHome, recommendPlaylists: rotated },
+        SWR_TTL.home
+      );
+    } else {
+      invalidateCache(key, { keepStale: true });
+    }
   }
   return rotated;
 }
@@ -3571,6 +3823,10 @@ export async function catalogGetPlaylist(
         });
         return {
           ...detail,
+          coverUrl: normalizeCatalogCover(detail.coverUrl, 500) || detail.coverUrl,
+          creatorAvatar: detail.creatorAvatar
+            ? normalizeCoverUrl(detail.creatorAvatar)
+            : detail.creatorAvatar,
           platform,
           songs: (detail.songs ?? []).map((s) => normalizeSong(s, platform)),
         };
@@ -3714,6 +3970,7 @@ export async function catalogGetArtist(
         });
         return {
           ...res,
+          avatar: normalizeCatalogCover(res.avatar, 500) || res.avatar,
           platform,
           hotSongs: (res.hotSongs ?? []).map((s) => normalizeSong(s, platform)),
           albums: (res.albums ?? []).map((a) =>
@@ -4074,6 +4331,9 @@ export async function catalogToggleLike(
   like: boolean,
   platform: MusicPlatform = 'qq'
 ): Promise<boolean> {
+  if (!Number.isFinite(songId) || songId <= 0 || isLocalTrackMid(songMid)) {
+    return false;
+  }
   const resolvedPlatform = resolvePlatform(platform);
   if (isTauriRuntime()) {
     const result = await invoke<boolean>('catalog_toggle_like', {
@@ -4161,6 +4421,106 @@ export async function lyricGet(
   songMid: string,
   options?: { allowBackendUpgrade?: boolean; platform?: MusicPlatform }
 ): Promise<ParsedLyrics> {
+  if (isLocalTrackMid(songMid)) {
+    const localKey = getLyricCacheKey(songId, songMid, 'qq');
+    const cachedLocal = frontendLyricsCache.get(localKey);
+    if (cachedLocal && cachedLocal.lyrics.lines.length > 0) {
+      return cachedLocal.lyrics;
+    }
+
+    const meta = lookupLocalTrackMeta(songMid);
+    const parts = songMid.split(':');
+    const tailId = parts.length >= 3 ? parts.slice(2).join(':') : '';
+    const lookupPathOrId = meta?.path || tailId;
+
+    // Priority 1 & 2: sibling `.lrc` file -> embedded audio lyrics via Rust backend
+    if (isTauriRuntime() && lookupPathOrId) {
+      try {
+        const localLyrics = await localLibraryGetLyrics(lookupPathOrId);
+        if (localLyrics && localLyrics.lines.length > 0) {
+          setCachedLyrics(songId, songMid, localLyrics, 'qq');
+          return localLyrics;
+        }
+      } catch {
+        // fall through to online matching
+      }
+    }
+
+    // Priority 3: online lyrics matching by local track title + artist
+    const rawTitle = (meta?.title || '').trim();
+    const rawArtist = (meta?.artist || '').trim();
+    const isGenericArtist =
+      !rawArtist ||
+      rawArtist === '本地音乐' ||
+      rawArtist === '未知歌手';
+    const isGenericTitle =
+      !rawTitle || rawTitle === '本地音频' || rawTitle === '未知曲目';
+
+    if (!isGenericTitle) {
+      const keyword = isGenericArtist ? rawTitle : `${rawTitle} ${rawArtist}`;
+      const normTitle = rawTitle.toLowerCase();
+      const normArtist = isGenericArtist ? '' : rawArtist.toLowerCase();
+
+      const tryPlatformOnlineMatch = async (
+        targetPlatform: MusicPlatform
+      ): Promise<ParsedLyrics | null> => {
+        try {
+          const searchRes = await catalogSearch(
+            keyword,
+            'song',
+            1,
+            targetPlatform
+          );
+          const candidates = searchRes?.songs ?? [];
+          if (!candidates.length) return null;
+
+          const scored = candidates
+            .map((cand) => {
+              const ct = (cand.title || '').toLowerCase();
+              const ca = (cand.artistText || '').toLowerCase();
+              let score = 0;
+              if (ct === normTitle) score += 6;
+              else if (ct.includes(normTitle) || normTitle.includes(ct))
+                score += 3;
+              if (normArtist) {
+                if (ca === normArtist) score += 4;
+                else if (ca.includes(normArtist) || normArtist.includes(ca))
+                  score += 2;
+              }
+              return { cand, score };
+            })
+            .sort((a, b) => b.score - a.score);
+
+          const best = scored[0]?.cand;
+          if (!best || (scored[0]?.score ?? 0) <= 0) return null;
+
+          const fetched = await lyricGet(best.id, best.mid, {
+            allowBackendUpgrade: false,
+            platform: targetPlatform,
+          });
+          return fetched && fetched.lines.length > 0 ? fetched : null;
+        } catch {
+          return null;
+        }
+      };
+
+      const matched =
+        (await tryPlatformOnlineMatch('qq')) ??
+        (await tryPlatformOnlineMatch('netease'));
+      if (matched) {
+        setCachedLyrics(songId, songMid, matched, 'qq');
+        return matched;
+      }
+    }
+
+    return {
+      isWordByWord: false,
+      lines: [],
+      hasTrans: false,
+      hasRoma: false,
+    };
+  }
+
   const platform = resolvePlatform(options?.platform);
   const key = getLyricCacheKey(songId, songMid, platform);
   const inFlight = inFlightLyricRequests.get(key);
@@ -4217,6 +4577,7 @@ export async function lyricPrefetch(
   platform: MusicPlatform = 'qq'
 ): Promise<boolean> {
   if (!songId && !(songMid ?? '').trim()) return false;
+  if (isLocalTrackMid(songMid)) return false;
   const resolvedPlatform = resolvePlatform(platform);
   const key = getLyricCacheKey(songId, songMid, resolvedPlatform);
   if (prefetchedLyricKeys.has(key)) return true;
@@ -4334,11 +4695,67 @@ export async function streamGetPlayUrl(
   platform: MusicPlatform = 'qq'
 ): Promise<PlayUrlResult> {
   const resolvedPlatform = resolvePlatform(platform);
+  const cleanMedia = (mediaMid ?? '').trim();
+
+  // Cross-restart resilient local playback:
+  // Re-register local file path on the currently alive random LocalStreamProxy port on demand!
+  if (isLocalTrackMid(songMid) || cleanMedia.startsWith('local-path:')) {
+    const parts = songMid.split(':');
+    const fmt = (parts[1] || 'AUDIO').toUpperCase();
+    const meta = lookupLocalTrackMeta(songMid, cleanMedia);
+    const localTarget =
+      (cleanMedia.startsWith('local-path:')
+        ? cleanMedia.slice('local-path:'.length).trim()
+        : '') ||
+      meta?.path ||
+      (parts.length >= 3 && !/^https?:\/\//.test(cleanMedia)
+        ? parts.slice(2).join(':')
+        : '');
+
+    if (isTauriRuntime() && localTarget) {
+      try {
+        const resolved = await localLibraryResolveStream(localTarget);
+        registerLocalTrackMeta(songMid, {
+          path: resolved.path,
+          title: resolved.title,
+          artist: resolved.artist,
+        });
+        return {
+          url: resolved.url,
+          quality: resolved.quality || 'sq',
+          format: resolved.format || `本地 ${fmt}`,
+          isPreview: false,
+        };
+      } catch {
+        // Fallback below if legacy in-session URL is still valid
+      }
+    }
+
+    if (
+      cleanMedia &&
+      /^https?:\/\/127\.0\.0\.1:\d+\/local-audio\/[0-9a-fA-F]+$/.test(
+        cleanMedia
+      )
+    ) {
+      return {
+        url: cleanMedia,
+        quality: 'sq',
+        format: `本地 ${fmt}`,
+        isPreview: false,
+      };
+    }
+
+    return {
+      url: getOrCreateDemoAudioUrl(songMid),
+      quality: 'sq',
+      format: `本地 ${fmt}`,
+      isPreview: false,
+    };
+  }
   if (isTauriRuntime()) {
-    const cleanMediaMid = mediaMid?.trim();
     return invoke<PlayUrlResult>('stream_get_play_url', {
       songMid,
-      mediaMid: cleanMediaMid ? cleanMediaMid : undefined,
+      mediaMid: cleanMedia ? cleanMedia : undefined,
       quality,
       platform: resolvedPlatform,
     });
@@ -4450,6 +4867,289 @@ export async function appExitNow(): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Local Music Library & System Explorer API
+// ---------------------------------------------------------------------------
+
+export async function systemOpenPath(path: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>('system_open_path', { path });
+}
+
+export async function localLibraryGetSnapshot(): Promise<LocalLibrarySnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      folders: [],
+      tracks: [],
+      totalTracks: 0,
+      totalBytes: 0,
+      losslessCount: 0,
+      updatedAtMs: Date.now(),
+    };
+  }
+  return invoke<LocalLibrarySnapshot>('local_library_get_snapshot');
+}
+
+export async function localLibraryAddFolder(
+  folderPath?: string | null
+): Promise<LocalLibrarySnapshot | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<LocalLibrarySnapshot | null>('local_library_add_folder', {
+    folderPath: folderPath ?? null,
+  });
+}
+
+export async function localLibraryRemoveFolder(
+  folderPath: string
+): Promise<LocalLibrarySnapshot> {
+  if (!isTauriRuntime()) {
+    return localLibraryGetSnapshot();
+  }
+  return invoke<LocalLibrarySnapshot>('local_library_remove_folder', {
+    folderPath,
+  });
+}
+
+export async function localLibraryRescan(): Promise<LocalLibrarySnapshot> {
+  if (!isTauriRuntime()) {
+    return localLibraryGetSnapshot();
+  }
+  return invoke<LocalLibrarySnapshot>('local_library_rescan');
+}
+
+export async function localLibraryResolveStream(
+  path: string
+): Promise<LocalResolvedStream> {
+  if (!isTauriRuntime()) {
+    throw new Error('本地音乐流仅在桌面客户端中可用');
+  }
+  return invoke<LocalResolvedStream>('local_library_resolve_stream', { path });
+}
+
+export async function localLibraryGetLyrics(
+  path: string
+): Promise<ParsedLyrics | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<ParsedLyrics | null>('local_library_get_lyrics', { path });
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Platform Official Listening Archive & Cloud Sync API
+// ---------------------------------------------------------------------------
+
+function createMockCloudArchiveSnapshot(): CloudArchiveSnapshot {
+  const now = Date.now();
+  const neteaseSongs = MOCK_NETEASE_SONGS.map((s) => normalizeSong(s, 'netease'));
+  const weekRecords = neteaseSongs.slice(0, 5).map((song, idx) => ({
+    playCount: Math.max(4, 18 - idx * 3),
+    score: Math.max(35, 100 - idx * 14),
+    song,
+  }));
+  const allRecords = neteaseSongs.slice(0, 6).map((song, idx) => ({
+    playCount: Math.max(12, 96 - idx * 15),
+    score: Math.max(40, 100 - idx * 11),
+    song,
+  }));
+  const recentSongs = neteaseSongs.slice(0, 5).map((song, idx) => ({
+    playTimeMs: now - (idx + 1) * 38 * 60 * 1000,
+    song,
+  }));
+
+  return {
+    fetchedAt: now,
+    netease: {
+      loggedIn: true,
+      userId: MOCK_NETEASE_USER_PROFILE.uin,
+      nickname: MOCK_NETEASE_USER_PROFILE.nickname,
+      avatar: MOCK_NETEASE_USER_PROFILE.avatar,
+      level: 9,
+      listenSongs: 4286,
+      createDays: 2145,
+      createTimeMs: now - 2145 * 86_400_000,
+      weekRecords,
+      allRecords,
+      recentSongs,
+      recordsPrivate: false,
+      note: '预览模式数据',
+    },
+    qq: {
+      loggedIn: true,
+      uin: MOCK_USER_PROFILE.uin,
+      nickname: MOCK_USER_PROFILE.nickname,
+      avatar: MOCK_USER_PROFILE.avatar,
+      isVip: MOCK_USER_PROFILE.isVip,
+      vipLevel: MOCK_USER_PROFILE.vipLevel,
+      musicLevel: 12,
+      vipScore: 36840,
+      likedCount: 286,
+      createdPlaylistCount: 8,
+      favPlaylistCount: 24,
+      signature: MOCK_USER_PROFILE.signature ?? null,
+      geneTags: ['深夜', 'Synth-Pop', '华语', '日系', 'Hi-Res'],
+      reportHighlights: [
+        {
+          title: '常听时段',
+          value: '22:00 – 01:00',
+          subtitle: '夜间收听占比最高',
+        },
+        {
+          title: '常用音质',
+          value: 'FLAC 无损',
+          subtitle: '优先无损播放',
+        },
+      ],
+      note: '预览模式数据',
+    },
+  };
+}
+
+export async function archiveGetCloudStats(): Promise<CloudArchiveSnapshot> {
+  if (isTauriRuntime()) {
+    const raw = await invoke<CloudArchiveSnapshot>('archive_get_cloud_stats');
+    return {
+      fetchedAt: raw.fetchedAt || Date.now(),
+      netease: {
+        ...raw.netease,
+        weekRecords: (raw.netease?.weekRecords ?? []).map((item) => ({
+          ...item,
+          song: normalizeSong(item.song, 'netease'),
+        })),
+        allRecords: (raw.netease?.allRecords ?? []).map((item) => ({
+          ...item,
+          song: normalizeSong(item.song, 'netease'),
+        })),
+        recentSongs: (raw.netease?.recentSongs ?? []).map((item) => ({
+          ...item,
+          song: normalizeSong(item.song, 'netease'),
+        })),
+      },
+      qq: {
+        ...raw.qq,
+        geneTags: Array.isArray(raw.qq?.geneTags) ? raw.qq.geneTags : [],
+        reportHighlights: Array.isArray(raw.qq?.reportHighlights)
+          ? raw.qq.reportHighlights
+          : [],
+      },
+    };
+  }
+  return createMockCloudArchiveSnapshot();
+}
+
+export async function neteaseScrobblePlay(
+  songId: number,
+  sourceId?: string,
+  playedSecs?: number
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  if (!Number.isFinite(songId) || songId <= 0) return false;
+  try {
+    return await invoke<boolean>('netease_scrobble_play', {
+      songId: Math.round(songId),
+      sourceId: sourceId ?? null,
+      playedSecs: Math.max(1, Math.round(playedSecs ?? 60)),
+    });
+  } catch {
+    return false;
+  }
+}
+
+function createDefaultCloudSyncConfigView(): CloudSyncConfigView {
+  return {
+    enabled: false,
+    mode: 'rest',
+    endpointUrl: '',
+    hasToken: false,
+    tokenMasked: '',
+    profileId: 'default',
+    webdavUrl: '',
+    webdavUsername: '',
+    hasWebdavPassword: false,
+    webdavPath: 'scaiom-listening-archive.json',
+    autoSync: true,
+    lastSyncAt: 0,
+    lastSyncStatus: 'idle',
+    lastSyncError: null,
+  };
+}
+
+export async function cloudSyncGetConfig(): Promise<CloudSyncConfigView> {
+  if (!isTauriRuntime()) return createDefaultCloudSyncConfigView();
+  return invoke<CloudSyncConfigView>('cloud_sync_get_config');
+}
+
+export async function cloudSyncSaveConfig(
+  config: CloudSyncConfigInput
+): Promise<CloudSyncConfigView> {
+  if (!isTauriRuntime()) {
+    const token = config.token?.trim() ?? '';
+    return {
+      enabled: Boolean(config.enabled),
+      mode: config.mode === 'webdav' ? 'webdav' : 'rest',
+      endpointUrl: config.endpointUrl ?? '',
+      hasToken: token.length > 0,
+      tokenMasked:
+        token.length > 6
+          ? `${token.slice(0, 2)}••••${token.slice(-2)}`
+          : token.length > 0
+            ? '••••'
+            : '',
+      profileId: config.profileId?.trim() || 'default',
+      webdavUrl: config.webdavUrl ?? '',
+      webdavUsername: config.webdavUsername ?? '',
+      hasWebdavPassword: Boolean(config.webdavPassword?.trim()),
+      webdavPath: config.webdavPath?.trim() || 'scaiom-listening-archive.json',
+      autoSync: Boolean(config.autoSync),
+      lastSyncAt: 0,
+      lastSyncStatus: 'idle',
+      lastSyncError: null,
+    };
+  }
+  return invoke<CloudSyncConfigView>('cloud_sync_save_config', { config });
+}
+
+export async function cloudSyncTest(
+  config?: CloudSyncConfigInput
+): Promise<CloudSyncTestResult> {
+  if (!isTauriRuntime()) {
+    return {
+      ok: false,
+      statusCode: 0,
+      message: '云端同步仅在桌面客户端中可用',
+      latencyMs: 0,
+      remoteExists: false,
+    };
+  }
+  return invoke<CloudSyncTestResult>('cloud_sync_test', {
+    config: config ?? null,
+  });
+}
+
+export async function cloudSyncPull(): Promise<CloudSyncPullResult> {
+  if (!isTauriRuntime()) {
+    return {
+      exists: false,
+      payloadJson: null,
+      etag: null,
+      pulledAt: Date.now(),
+    };
+  }
+  return invoke<CloudSyncPullResult>('cloud_sync_pull');
+}
+
+export async function cloudSyncPush(
+  payloadJson: string
+): Promise<CloudSyncPushResult> {
+  if (!isTauriRuntime()) {
+    return {
+      ok: false,
+      etag: null,
+      bytes: new TextEncoder().encode(payloadJson).length,
+      pushedAt: Date.now(),
+    };
+  }
+  return invoke<CloudSyncPushResult>('cloud_sync_push', { payloadJson });
+}
+
 export const api = {
   isTauriRuntime,
   authGetQr,
@@ -4495,4 +5195,18 @@ export const api = {
   trayUpdateState,
   windowSetCloseToTray,
   appExitNow,
+  systemOpenPath,
+  localLibraryGetSnapshot,
+  localLibraryAddFolder,
+  localLibraryRemoveFolder,
+  localLibraryRescan,
+  localLibraryResolveStream,
+  localLibraryGetLyrics,
+  archiveGetCloudStats,
+  neteaseScrobblePlay,
+  cloudSyncGetConfig,
+  cloudSyncSaveConfig,
+  cloudSyncTest,
+  cloudSyncPull,
+  cloudSyncPush,
 };

@@ -379,7 +379,8 @@ export function createAppleMusicIosMesh(
   presetSlot: number,
   isVerticalLayout: boolean,
   controlPointCount?: number,
-  subdivisionLevels?: number
+  subdivisionLevels?: number,
+  aspectRatio?: number
 ): PinchMeshGeometry {
   const presets = isVerticalLayout ? PORTRAIT_PRESETS : LANDSCAPE_PRESETS;
   const resolvedIndex = isVerticalLayout
@@ -420,23 +421,65 @@ export function createAppleMusicIosMesh(
     toGridData = subdivide(toGridData);
   }
 
+  // Damp long-axis warp displacement on ultrawide (>1.85) or ultra-tall (<0.54) viewports
+  let xWarpDamp = 1.0;
+  let yWarpDamp = 1.0;
+  if (
+    aspectRatio !== undefined &&
+    Number.isFinite(aspectRatio) &&
+    aspectRatio > 0
+  ) {
+    if (aspectRatio > 1.85) {
+      xWarpDamp = 1 / Math.sqrt(aspectRatio / 1.8);
+    } else if (aspectRatio < 0.54) {
+      const tallRatio = 1 / aspectRatio;
+      yWarpDamp = 1 / Math.sqrt(tallRatio / 1.8);
+    }
+  }
+
   const rows = fromGrid.length;
   const cols = fromGrid[0].length;
+  const lastRow = rows - 1;
+  const lastCol = cols - 1;
   const vertexCount = rows * cols;
   const vertices = new Float32Array(vertexCount * 6);
 
   for (let row = 0; row < rows; row++) {
     // WebGL FBO texture space has v=0 at bottom (NDC y=-1), v=1 at top (NDC y=+1)
-    const v = row / (rows - 1);
+    const v = row / lastRow;
     for (let col = 0; col < cols; col++) {
-      const u = col / (cols - 1);
+      const u = col / lastCol;
       const fromPt = fromGrid[row][col];
       const toPt = toGridData[row][col];
+
+      let fromX = fromPt.x;
+      let fromY = fromPt.y;
+      let toX = fromX + (toPt.x - fromX) * xWarpDamp;
+      let toY = fromY + (toPt.y - fromY) * yWarpDamp;
+
+      // Outer-border zero-gap envelope anchoring: prevent recessed presets (e.g. PRESET_3 bottom edge)
+      // from exposing unwarped backing pixels in NDC [-1, 1] when gl.BLEND is disabled.
+      if (col === 0) {
+        fromX = Math.min(fromX, -0.02);
+        toX = Math.min(toX, -0.02);
+      } else if (col === lastCol) {
+        fromX = Math.max(fromX, 1.02);
+        toX = Math.max(toX, 1.02);
+      }
+
+      if (row === 0) {
+        fromY = Math.min(fromY, -0.02);
+        toY = Math.min(toY, -0.02);
+      } else if (row === lastRow) {
+        fromY = Math.max(fromY, 1.02);
+        toY = Math.max(toY, 1.02);
+      }
+
       const base = (row * cols + col) * 6;
-      vertices[base] = fromPt.x * 2 - 1;
-      vertices[base + 1] = fromPt.y * 2 - 1;
-      vertices[base + 2] = toPt.x * 2 - 1;
-      vertices[base + 3] = toPt.y * 2 - 1;
+      vertices[base] = fromX * 2 - 1;
+      vertices[base + 1] = fromY * 2 - 1;
+      vertices[base + 2] = toX * 2 - 1;
+      vertices[base + 3] = toY * 2 - 1;
       vertices[base + 4] = u;
       vertices[base + 5] = v;
     }

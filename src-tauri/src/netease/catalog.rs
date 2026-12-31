@@ -12,11 +12,12 @@ use futures_util::stream::{self, StreamExt};
 use serde_json::{json, Value};
 
 use crate::netease::client::NeteaseClient;
+use crate::netease::login::parse_account_response;
 use crate::qq::models::{
     derive_accent_color, normalize_image_url, AlbumRef, AlbumSummary, ArtistDetail, ArtistRef,
-    CommentItem, DiscoverCategory, DiscoverFeed, HomeFeed, LibraryData, PlaylistDetail,
-    PlaylistSummary, SearchResult, Song, ToplistSummary, ToplistTrackPreview, DEFAULT_AVATAR_URL,
-    DEFAULT_COVER_URL,
+    CommentItem, DiscoverCategory, DiscoverFeed, HomeFeed, LibraryData, NeteaseArchiveData,
+    OfficialPlayRecordItem, OfficialRecentSongItem, PlaylistDetail, PlaylistSummary, SearchResult,
+    Song, ToplistSummary, ToplistTrackPreview, DEFAULT_AVATAR_URL, DEFAULT_COVER_URL,
 };
 
 /// 网易云官方核心排行榜优先排序 ID（飙升 / 新歌 / 原创 / 热歌 / 说唱 / 电音 / ACG / 欧美 / 日语 / 韩语 / 古风 / 民谣）。
@@ -1061,7 +1062,7 @@ pub async fn search(
                 cloudsearch_raw(client, kw, 1, 30, song_offset),
                 cloudsearch_raw(client, kw, 1000, 12, 0),
                 cloudsearch_raw(client, kw, 10, 12, 0),
-                cloudsearch_raw(client, kw, 100, 8, 0),
+                cloudsearch_raw(client, kw, 100, 16, 0),
             );
 
             let (songs, song_total) = song_res
@@ -1160,6 +1161,352 @@ pub async fn toggle_like(
     }
 
     Ok(like)
+}
+
+/// 13. 获取网易云音乐官方听歌档案（累计听歌数、等级、村龄、周榜/总榜前 50、最近播放前 50）。
+///
+/// 未登录时返回 `logged_in: false` 的安全空档案，不抛出错误。
+pub async fn fetch_listening_archive(client: &NeteaseClient) -> Result<NeteaseArchiveData, String> {
+    let cred = client.credential().await;
+    if !cred.is_valid() {
+        return Ok(NeteaseArchiveData {
+            logged_in: false,
+            ..Default::default()
+        });
+    }
+
+    let mut uid = cred.user_id;
+    let mut nickname = cred.nickname.clone();
+    let mut avatar = cred.avatar.clone();
+
+    if uid == 0 {
+        if let Ok(acc_resp) = client.eapi_post("/api/nuser/account/get", json!({})).await {
+            if let Ok(Some(info)) = parse_account_response(&acc_resp) {
+                uid = info.user_id;
+                if nickname.trim().is_empty() {
+                    nickname = info.nickname.clone();
+                }
+                if avatar.trim().is_empty() {
+                    avatar = info.avatar.clone();
+                }
+                let _ = client
+                    .update_profile(
+                        Some(info.user_id),
+                        Some(info.nickname),
+                        Some(info.avatar),
+                        Some(info.vip_type),
+                        None,
+                        Some(info.signature),
+                        None,
+                    )
+                    .await;
+            }
+        }
+    }
+
+    if uid == 0 {
+        return Ok(NeteaseArchiveData {
+            logged_in: false,
+            ..Default::default()
+        });
+    }
+
+    let detail_fut = async {
+        let by_path = client
+            .eapi_post(&format!("/api/v1/user/detail/{uid}"), json!({}))
+            .await;
+        if let Ok(ref resp) = by_path {
+            let code = resp.get("code").and_then(Value::as_i64).unwrap_or(-1);
+            if code == 200
+                && (resp.get("profile").is_some() || resp.get("listenSongs").is_some())
+            {
+                return by_path;
+            }
+        }
+        let by_body = client
+            .eapi_post("/api/v1/user/detail", json!({ "uid": uid }))
+            .await;
+        if by_body.is_ok() {
+            by_body
+        } else {
+            by_path
+        }
+    };
+
+    let week_fut = client.eapi_post(
+        "/api/v1/play/record",
+        json!({ "uid": uid, "type": 1 }),
+    );
+    let all_fut = client.eapi_post(
+        "/api/v1/play/record",
+        json!({ "uid": uid, "type": 0 }),
+    );
+    let recent_fut = client.eapi_post(
+        "/api/record/recent/song",
+        json!({ "limit": 50 }),
+    );
+
+    let (detail_res, week_res, all_res, recent_res) =
+        tokio::join!(detail_fut, week_fut, all_fut, recent_fut);
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let mut level: u32 = 0;
+    let mut listen_songs: u64 = 0;
+    let mut create_days: u32 = 0;
+    let mut create_time_ms: u64 = 0;
+
+    if let Ok(ref detail_resp) = detail_res {
+        let parsed = parse_user_detail_archive(detail_resp, now_ms);
+        level = parsed.level;
+        listen_songs = parsed.listen_songs;
+        create_days = parsed.create_days;
+        create_time_ms = parsed.create_time_ms;
+        if !parsed.nickname.is_empty() {
+            nickname = parsed.nickname;
+        }
+        if !parsed.avatar.is_empty() {
+            avatar = parsed.avatar;
+        }
+    }
+
+    let (week_records, week_private) = match &week_res {
+        Ok(resp) => parse_play_records_response(resp, true, 50),
+        Err(_) => (Vec::new(), false),
+    };
+    let (all_records, all_private) = match &all_res {
+        Ok(resp) => parse_play_records_response(resp, false, 50),
+        Err(_) => (Vec::new(), false),
+    };
+    let recent_songs = match &recent_res {
+        Ok(resp) => parse_recent_songs_response(resp, 50),
+        Err(_) => Vec::new(),
+    };
+
+    let records_private = week_private || all_private;
+    let note = if records_private {
+        Some(
+            "当前网易云账号开启了听歌排行隐私保护（无法读取周榜/总榜），仍可正常展示累计听歌数与最近播放；如需开放可在网易云客户端隐私设置中调整。"
+                .to_string(),
+        )
+    } else if detail_res.is_err() && week_res.is_err() && all_res.is_err() && recent_res.is_err() {
+        Some("网易云官方档案接口暂时不可达，请稍后点击刷新重试。".to_string())
+    } else {
+        None
+    };
+
+    let final_nickname = if nickname.trim().is_empty() {
+        format!("网易云用户 {uid}")
+    } else {
+        nickname.trim().to_string()
+    };
+    let final_avatar = netease_image_url(&avatar, Some(200), DEFAULT_AVATAR_URL);
+
+    Ok(NeteaseArchiveData {
+        logged_in: true,
+        user_id: uid.to_string(),
+        nickname: final_nickname,
+        avatar: final_avatar,
+        level,
+        listen_songs,
+        create_days,
+        create_time_ms,
+        week_records,
+        all_records,
+        recent_songs,
+        records_private,
+        note,
+    })
+}
+
+/// 14. 网易云官方听歌打卡（`/api/feedback/weblog`），仅在已登录且 `song_id > 0` 时上报。
+pub async fn scrobble_play(
+    client: &NeteaseClient,
+    song_id: u64,
+    source_id: Option<&str>,
+    played_secs: u64,
+) -> Result<bool, String> {
+    if !client.is_logged_in().await || song_id == 0 {
+        return Ok(false);
+    }
+
+    let payload = build_scrobble_payload(song_id, source_id, played_secs)?;
+    let resp = client.eapi_post("/api/feedback/weblog", payload).await?;
+    let code = resp.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    Ok(code == 200)
+}
+
+pub(crate) fn build_scrobble_payload(
+    song_id: u64,
+    source_id: Option<&str>,
+    played_secs: u64,
+) -> Result<Value, String> {
+    let logs = json!([{
+        "action": "play",
+        "json": {
+            "download": 0,
+            "end": "playend",
+            "id": song_id,
+            "sourceId": source_id.unwrap_or_default(),
+            "time": played_secs.max(1),
+            "type": "song",
+            "wifi": 0,
+            "source": "list",
+        }
+    }]);
+    let logs_str = serde_json::to_string(&logs)
+        .map_err(|e| format!("序列化网易云打卡载荷失败: {e}"))?;
+    Ok(json!({ "logs": logs_str }))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ParsedNeteaseUserDetail {
+    pub nickname: String,
+    pub avatar: String,
+    pub level: u32,
+    pub listen_songs: u64,
+    pub create_days: u32,
+    pub create_time_ms: u64,
+}
+
+/// 解析 `/api/v1/user/detail/{uid}` 或 `/api/v1/user/detail` 返回的用户听歌概览。
+pub(crate) fn parse_user_detail_archive(resp: &Value, now_ms: u64) -> ParsedNeteaseUserDetail {
+    let profile = resp.get("profile").filter(|v| v.is_object());
+
+    let nickname = profile
+        .map(|p| get_str(p, &["nickname"]))
+        .unwrap_or_default();
+    let raw_avatar = profile
+        .map(|p| get_str(p, &["avatarUrl"]))
+        .unwrap_or_default();
+    let avatar = if raw_avatar.is_empty() {
+        String::new()
+    } else {
+        netease_image_url(&raw_avatar, Some(200), DEFAULT_AVATAR_URL)
+    };
+
+    let level = get_u64(resp, &["level"]) as u32;
+    let listen_songs = get_u64(resp, &["listenSongs"]);
+
+    let raw_create_time = {
+        let top = get_u64(resp, &["createTime"]);
+        if top > 0 {
+            top
+        } else {
+            profile
+                .map(|p| get_u64(p, &["createTime"]))
+                .unwrap_or(0)
+        }
+    };
+    let create_time_ms = if raw_create_time > 0 && raw_create_time < 10_000_000_000 {
+        raw_create_time.saturating_mul(1000)
+    } else {
+        raw_create_time
+    };
+
+    let mut create_days = get_u64(resp, &["createDays"]) as u32;
+    if create_days == 0 && create_time_ms > 0 && now_ms > create_time_ms {
+        create_days = ((now_ms - create_time_ms) / 86_400_000) as u32;
+    }
+
+    ParsedNeteaseUserDetail {
+        nickname,
+        avatar,
+        level,
+        listen_songs,
+        create_days,
+        create_time_ms,
+    }
+}
+
+/// 解析 `/api/v1/play/record` 响应（`type=1` 对应 `weekData`，`type=0` 对应 `allData`）。
+///
+/// 返回 `(解析后的前 limit 首记录, 是否触发隐私权限隐藏)`；`playCount` 为 0 时严格保留 0，绝不臆造。
+pub(crate) fn parse_play_records_response(
+    resp: &Value,
+    is_week: bool,
+    limit: usize,
+) -> (Vec<OfficialPlayRecordItem>, bool) {
+    let code = resp.get("code").and_then(Value::as_i64).unwrap_or(200);
+    let msg = get_str(resp, &["msg", "message"]);
+    let msg_indicates_private = msg.contains("无权限")
+        || msg.contains("隐私")
+        || msg.contains("隐藏")
+        || msg.to_ascii_lowercase().contains("permission")
+        || msg.to_ascii_lowercase().contains("private");
+
+    if code == -2 || (code != 200 && msg_indicates_private) {
+        return (Vec::new(), true);
+    }
+    if code != 200 {
+        return (Vec::new(), false);
+    }
+
+    let key = if is_week { "weekData" } else { "allData" };
+    let list = resp
+        .get(key)
+        .or_else(|| resp.get("data").and_then(|d| d.get(key)))
+        .and_then(Value::as_array);
+
+    let Some(arr) = list else {
+        return (Vec::new(), false);
+    };
+
+    let records = arr
+        .iter()
+        .filter_map(|entry| {
+            let song_val = entry.get("song")?;
+            let song = parse_song_object(song_val, song_val.get("privilege"))?;
+            let play_count = get_u64(entry, &["playCount", "playcount"]);
+            let score = get_u64(entry, &["score"]).min(100) as u32;
+            Some(OfficialPlayRecordItem {
+                play_count,
+                score,
+                song,
+            })
+        })
+        .take(limit)
+        .collect();
+
+    (records, false)
+}
+
+/// 解析 `/api/record/recent/song` 最近播放记录。
+pub(crate) fn parse_recent_songs_response(
+    resp: &Value,
+    limit: usize,
+) -> Vec<OfficialRecentSongItem> {
+    let code = resp.get("code").and_then(Value::as_i64).unwrap_or(200);
+    if code != 200 {
+        return Vec::new();
+    }
+
+    let list = resp
+        .pointer("/data/list")
+        .or_else(|| resp.get("list"))
+        .and_then(Value::as_array);
+
+    let Some(arr) = list else {
+        return Vec::new();
+    };
+
+    arr.iter()
+        .filter_map(|entry| {
+            let song_val = entry.get("data").or_else(|| entry.get("song"))?;
+            let song = parse_song_object(song_val, song_val.get("privilege"))?;
+            let raw_time = get_u64(entry, &["playTime", "playtime", "playTimeMs"]);
+            let play_time_ms = if raw_time > 0 && raw_time < 10_000_000_000 {
+                raw_time.saturating_mul(1000)
+            } else {
+                raw_time
+            };
+            Some(OfficialRecentSongItem { play_time_ms, song })
+        })
+        .take(limit)
+        .collect()
 }
 
 // ============================================================================
@@ -1405,6 +1752,9 @@ pub(crate) fn parse_song_object(item: &Value, privilege: Option<&Value>) -> Opti
                 continue;
             }
             let a_avatar = get_str(a, &["picUrl", "img1v1Url"]);
+            let aliases = extract_netease_artist_aliases(a, &aname);
+            let song_count_raw = get_u64(a, &["musicSize", "songSize"]);
+            let album_count_raw = get_u64(a, &["albumSize"]);
             artists.push(ArtistRef {
                 id: aid,
                 mid: aid.to_string(),
@@ -1412,6 +1762,11 @@ pub(crate) fn parse_song_object(item: &Value, privilege: Option<&Value>) -> Opti
                 avatar: (!a_avatar.is_empty())
                     .then(|| netease_image_url(&a_avatar, Some(300), DEFAULT_AVATAR_URL)),
                 platform: ncm_platform(),
+                aliases,
+                song_count: (song_count_raw > 0)
+                    .then_some(song_count_raw.min(u32::MAX as u64) as u32),
+                album_count: (album_count_raw > 0)
+                    .then_some(album_count_raw.min(u32::MAX as u64) as u32),
             });
         }
     }
@@ -2090,6 +2445,90 @@ pub(crate) fn parse_search_albums(resp: &Value) -> (Vec<AlbumSummary>, u64) {
     (albums, total)
 }
 
+fn extract_parenthetical_aliases(raw: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' => stack.push((')', idx + ch.len_utf8())),
+            '（' => stack.push(('）', idx + ch.len_utf8())),
+            '[' => stack.push((']', idx + ch.len_utf8())),
+            '【' => stack.push(('】', idx + ch.len_utf8())),
+            ')' | '）' | ']' | '】' => {
+                if let Some(&(expected, start)) = stack.last() {
+                    if expected == ch {
+                        stack.pop();
+                        if stack.is_empty() && start < idx {
+                            let inner = raw[start..idx].trim();
+                            if !inner.is_empty() {
+                                results.push(inner.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    results
+}
+
+fn push_unique_artist_alias(
+    target: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    raw: &str,
+) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let key = trimmed.to_lowercase();
+    if seen.insert(key) {
+        target.push(trimmed.to_string());
+    }
+    if trimmed.contains(['/', '|', '、', ';', '；', ',', '，']) {
+        for part in trimmed.split(['/', '|', '、', ';', '；', ',', '，']) {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let p_key = p.to_lowercase();
+            if seen.insert(p_key) {
+                target.push(p.to_string());
+            }
+        }
+    }
+}
+
+fn extract_netease_artist_aliases(item: &Value, display_name: &str) -> Option<Vec<String>> {
+    let mut aliases: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let trimmed_name = display_name.trim();
+    if !trimmed_name.is_empty() {
+        seen.insert(trimmed_name.to_lowercase());
+    }
+
+    for seg in extract_parenthetical_aliases(trimmed_name) {
+        push_unique_artist_alias(&mut aliases, &mut seen, &seg);
+    }
+
+    for key in ["alias", "alia", "trans", "transNames", "tns"] {
+        if let Some(val) = item.get(key) {
+            if let Some(arr) = val.as_array() {
+                for entry in arr {
+                    if let Some(s) = entry.as_str() {
+                        push_unique_artist_alias(&mut aliases, &mut seen, s);
+                    }
+                }
+            } else if let Some(s) = val.as_str() {
+                push_unique_artist_alias(&mut aliases, &mut seen, s);
+            }
+        }
+    }
+
+    (!aliases.is_empty()).then_some(aliases)
+}
+
 pub(crate) fn parse_search_artists(resp: &Value) -> (Vec<ArtistRef>, u64) {
     let Some(result) = resp.get("result") else {
         return (Vec::new(), 0);
@@ -2107,12 +2546,20 @@ pub(crate) fn parse_search_artists(resp: &Value) -> (Vec<ArtistRef>, u64) {
                         return None;
                     }
                     let raw_pic = get_str(item, &["picUrl", "img1v1Url"]);
+                    let aliases = extract_netease_artist_aliases(item, &name);
+                    let song_count_raw = get_u64(item, &["musicSize", "songSize"]);
+                    let album_count_raw = get_u64(item, &["albumSize"]);
                     Some(ArtistRef {
                         id,
                         mid: id.to_string(),
                         name,
                         avatar: Some(netease_image_url(&raw_pic, Some(300), DEFAULT_AVATAR_URL)),
                         platform: ncm_platform(),
+                        aliases,
+                        song_count: (song_count_raw > 0)
+                            .then_some(song_count_raw.min(u32::MAX as u64) as u32),
+                        album_count: (album_count_raw > 0)
+                            .then_some(album_count_raw.min(u32::MAX as u64) as u32),
                     })
                 })
                 .collect()
@@ -2594,5 +3041,204 @@ mod tests {
         let fallback_titles: Vec<&str> =
             fallback_detail.songs.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(fallback_titles, vec!["First", "Second", "Third"]);
+    }
+
+    #[test]
+    fn test_parse_netease_user_detail_and_records_and_recent_songs() {
+        let detail_resp = json!({
+            "code": 200,
+            "level": 9,
+            "listenSongs": 15420,
+            "createDays": 2400,
+            "createTime": 1590000000000u64,
+            "profile": {
+                "nickname": "云村乐迷",
+                "avatarUrl": "http://p1.music.126.net/user/avatar.jpg"
+            }
+        });
+        let detail = parse_user_detail_archive(&detail_resp, 1_798_547_900_000);
+        assert_eq!(detail.level, 9);
+        assert_eq!(detail.listen_songs, 15_420);
+        assert_eq!(detail.create_days, 2_400);
+        assert_eq!(detail.create_time_ms, 1_590_000_000_000);
+        assert_eq!(detail.nickname, "云村乐迷");
+        assert_eq!(
+            detail.avatar,
+            "https://p1.music.126.net/user/avatar.jpg?param=200y200"
+        );
+
+        // 缺失 createDays 时根据 createTime 回推村龄
+        let detail_fallback = parse_user_detail_archive(
+            &json!({
+                "code": 200,
+                "level": 6,
+                "listenSongs": 321,
+                "profile": { "createTime": 1_700_000_000_000u64 }
+            }),
+            1_700_000_000_000 + 10 * 86_400_000,
+        );
+        assert_eq!(detail_fallback.create_days, 10);
+
+        // 周榜与总榜解析：playCount=0 必须原样保留 0，score 封顶 100
+        let week_resp = json!({
+            "code": 200,
+            "weekData": [
+                {
+                    "playCount": 14,
+                    "score": 100,
+                    "song": {
+                        "id": 186016,
+                        "name": "晴天",
+                        "ar": [{ "id": 6452, "name": "周杰伦" }],
+                        "al": { "id": 18905, "name": "叶惠美", "picUrl": "http://p1.music.126.net/a.jpg" },
+                        "dt": 269000
+                    }
+                },
+                {
+                    "playCount": 0,
+                    "score": 120,
+                    "song": {
+                        "id": 186001,
+                        "name": "七里香",
+                        "ar": [{ "id": 6452, "name": "周杰伦" }],
+                        "al": { "id": 18903, "name": "七里香" },
+                        "dt": 299000
+                    }
+                }
+            ]
+        });
+        let (week_items, week_priv) = parse_play_records_response(&week_resp, true, 50);
+        assert!(!week_priv);
+        assert_eq!(week_items.len(), 2);
+        assert_eq!(week_items[0].play_count, 14);
+        assert_eq!(week_items[0].score, 100);
+        assert_eq!(week_items[0].song.platform.as_deref(), Some("netease"));
+        assert_eq!(week_items[1].play_count, 0, "playCount 为 0 时绝不瞎编");
+        assert_eq!(week_items[1].score, 100, "score 应钳制在 0..=100");
+
+        // 隐私权限隐藏（code == -2）识别
+        let private_resp = json!({
+            "code": -2,
+            "msg": "无权限访问"
+        });
+        let (all_items, all_priv) = parse_play_records_response(&private_resp, false, 50);
+        assert!(all_priv);
+        assert!(all_items.is_empty());
+
+        // 最近播放列表解析
+        let recent_resp = json!({
+            "code": 200,
+            "data": {
+                "total": 1,
+                "list": [
+                    {
+                        "resourceId": "186016",
+                        "playTime": 1798547800123u64,
+                        "data": {
+                            "id": 186016,
+                            "name": "晴天",
+                            "ar": [{ "id": 6452, "name": "周杰伦" }],
+                            "al": { "id": 18905, "name": "叶惠美" },
+                            "dt": 269000
+                        }
+                    }
+                ]
+            }
+        });
+        let recent = parse_recent_songs_response(&recent_resp, 50);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].play_time_ms, 1_798_547_800_123);
+        assert_eq!(recent[0].song.id, 186_016);
+        assert_eq!(recent[0].song.platform.as_deref(), Some("netease"));
+    }
+
+    #[test]
+    fn test_build_scrobble_payload_format() {
+        let payload = build_scrobble_payload(186_016, Some("50012345"), 0).expect("payload");
+        let logs_str = payload["logs"].as_str().expect("logs string");
+        let logs_val: Value = serde_json::from_str(logs_str).expect("valid logs json");
+        assert_eq!(logs_val[0]["action"], "play");
+        assert_eq!(logs_val[0]["json"]["download"], 0);
+        assert_eq!(logs_val[0]["json"]["end"], "playend");
+        assert_eq!(logs_val[0]["json"]["id"], 186_016);
+        assert_eq!(logs_val[0]["json"]["sourceId"], "50012345");
+        assert_eq!(logs_val[0]["json"]["time"], 1, "played_secs 至少为 1");
+        assert_eq!(logs_val[0]["json"]["type"], "song");
+        assert_eq!(logs_val[0]["json"]["wifi"], 0);
+        assert_eq!(logs_val[0]["json"]["source"], "list");
+
+        let payload_no_src = build_scrobble_payload(186_016, None, 125).expect("payload no src");
+        let logs2: Value =
+            serde_json::from_str(payload_no_src["logs"].as_str().unwrap()).unwrap();
+        assert_eq!(logs2[0]["json"]["sourceId"], "");
+        assert_eq!(logs2[0]["json"]["time"], 125);
+    }
+
+    #[test]
+    fn test_parse_search_artists_and_song_artist_aliases_and_counts() {
+        let resp = json!({
+            "code": 200,
+            "result": {
+                "artistCount": 2,
+                "artists": [
+                    {
+                        "id": 6452,
+                        "name": "周杰伦",
+                        "alias": ["Jay Chou", "周董"],
+                        "trans": "Jay Chou",
+                        "transNames": ["Chou Chieh-lun"],
+                        "musicSize": 532,
+                        "albumSize": 39,
+                        "picUrl": "http://p1.music.126.net/jay.jpg"
+                    },
+                    {
+                        "id": 99999,
+                        "name": "Jay",
+                        "alias": [],
+                        "musicSize": 0,
+                        "albumSize": 0,
+                        "img1v1Url": "http://p1.music.126.net/obscure.jpg"
+                    }
+                ]
+            }
+        });
+
+        let (artists, total) = parse_search_artists(&resp);
+        assert_eq!(total, 2);
+        assert_eq!(artists.len(), 2);
+        assert_eq!(artists[0].name, "周杰伦");
+        assert_eq!(
+            artists[0].aliases.as_deref(),
+            Some(
+                &[
+                    "Jay Chou".to_string(),
+                    "周董".to_string(),
+                    "Chou Chieh-lun".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(artists[0].song_count, Some(532));
+        assert_eq!(artists[0].album_count, Some(39));
+        assert_eq!(artists[1].aliases, None);
+        assert_eq!(artists[1].song_count, None);
+        assert_eq!(artists[1].album_count, None);
+
+        let song_resp = json!({
+            "id": 186016,
+            "name": "晴天",
+            "ar": [{
+                "id": 6452,
+                "name": "周杰伦",
+                "alias": ["Jay Chou"],
+                "tns": ["周董"]
+            }],
+            "al": { "id": 18905, "name": "叶惠美" },
+            "dt": 269000
+        });
+        let song = parse_song_object(&song_resp, None).expect("song should parse");
+        assert_eq!(
+            song.artists[0].aliases.as_deref(),
+            Some(&["Jay Chou".to_string(), "周董".to_string()][..])
+        );
     }
 }

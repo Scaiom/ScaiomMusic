@@ -352,39 +352,16 @@ impl NeteaseCredential {
         self.save_to_path(&path)
     }
 
-    /// 将当前凭据原子保存到指定路径（临时文件 + rename）。
+    /// 将当前凭据真原子刷盘保存到指定路径（唯一临时文件 + `sync_all` + 退避 `rename`）。
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("创建网易云凭据目录失败 ({}): {e}", parent.display()))?;
-        }
-
         let mut normalized = self.clone();
         normalized.normalize();
 
         let serialized = serde_json::to_string_pretty(&normalized)
             .map_err(|e| format!("序列化网易云凭据失败: {e}"))?;
 
-        let tmp_path = path.with_extension("json.tmp");
-        fs::write(&tmp_path, serialized.as_bytes())
-            .map_err(|e| format!("写入网易云临时凭据失败 ({}): {e}", tmp_path.display()))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        }
-
-        if let Err(rename_err) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            fs::write(path, serialized.as_bytes()).map_err(|write_err| {
-                format!(
-                    "保存网易云凭据失败 ({}): rename={rename_err}, write={write_err}",
-                    path.display()
-                )
-            })?;
-        }
-        Ok(())
+        crate::playback_state::atomic_write_file_synced_private(path, serialized.as_bytes())
+            .map_err(|e| format!("保存网易云凭据失败 ({}): {e}", path.display()))
     }
 
     /// 删除默认持久化凭据文件（登出清理，幂等）。

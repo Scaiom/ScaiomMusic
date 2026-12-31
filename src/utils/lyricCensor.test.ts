@@ -1,5 +1,6 @@
 import type { LyricLine, ParsedLyrics } from '../types/music';
 import {
+  applyMaskRanges,
   censorLyricLine,
   censorParsedLyrics,
   censorText,
@@ -89,6 +90,21 @@ export function runLyricCensorTests(): { passed: number } {
       ['cocksucker', 'c********r'],
       ['pissed', 'p****d'],
       ['goddamn', 'g*****n'],
+      ['goddammit', 'g*******t'],
+      ['WTF', 'W*F'],
+      ['wtf', 'w*f'],
+      ['STFU', 'S**U'],
+      ['GTFO', 'G**O'],
+      ['MF', 'M*'],
+      ['MFs', 'M*s'],
+      ['MFer', 'M**r'],
+      ['MFers', 'M***s'],
+      ['fuckin’', 'f****n’'],
+      ['motherfuckin’', 'm**********n’'],
+      ['bullshittin’', 'b*********n’'],
+      ['f’ck', 'f**k'],
+      ['sh’t', 's**t'],
+      ['b’tch’s', 'b***h’s'],
     ];
 
     for (const [input, expected] of cases) {
@@ -208,6 +224,26 @@ export function runLyricCensorTests(): { passed: number } {
       'whorl',
       'bastion',
       'tit for tat',
+      'magna cum laude',
+      'summa cum laude',
+      'cum laude',
+      'pussy willow',
+      'pussy-willow',
+      'pussy willows',
+      'cock-a-doodle-doo',
+      'cock a doodle doo',
+      'cock-and-bull',
+      'a chink in the armor',
+      'chink in my armour',
+      'chinks in the armor',
+      'chink of light',
+      'spic and span',
+      'spic & span',
+      'spic-and-span',
+      "spic 'n' span",
+      'html',
+      'postmodern',
+      'atmosphere',
     ];
 
     for (const word of safeWords) {
@@ -231,12 +267,24 @@ export function runLyricCensorTests(): { passed: number } {
     assertEqual(censorText('我操，吓我一跳', 'clean'), '**，吓我一跳', 'interjection 我操');
     assertEqual(censorText('这人真傻B', 'clean'), '这人真**', '傻B');
     assertEqual(censorText('去你的fuck啊', 'clean'), '去你的f**k啊', 'mixed Chinese + English');
+    assertEqual(censorText('这TMD也太离谱了', 'clean'), '这***也太离谱了', 'TMD');
+    assertEqual(censorText('tmd别烦我', 'clean'), '***别烦我', 'lowercase tmd');
+    assertEqual(censorText('骂人NMSL和MLGB', 'clean'), '骂人****和****', 'NMSL & MLGB');
+    assertEqual(censorText('你TM在干嘛', 'clean'), '***在干嘛', '你TM');
+    assertEqual(censorText('他tm闭嘴', 'clean'), '***闭嘴', '他tm');
+    assertEqual(censorText('你TMD闭嘴', 'clean'), '你***闭嘴', '你TMD');
 
     const safeChineseLines = [
       '听妈妈的话，别让她受伤',
       '妈妈的爱一直都在',
       '老妈的唠叨我记在心里',
       '听你妈的话早点回家',
+      '妈的话我记在心里',
+      '妈的笑容像春风一样',
+      '妈的饭菜最香甜',
+      '妈的背影和白发',
+      '你妈的叮嘱别忘记',
+      '你妈的唠叨都是爱',
       '我靠在你的肩膀上睡着了',
       '我擦干眼泪继续往前走',
       '我操作着方向盘穿过黑夜',
@@ -485,6 +533,17 @@ export function runLyricCensorTests(): { passed: number } {
     for (let i = 0; i < 5; i++) {
       assertEqual(censorText('fuck shit 他妈的', 'clean'), 'f**k s**t ***', `repeat #${i}`);
     }
+
+    // UTF-16 surrogate-pair boundary safety: applyMaskRanges never splits a non-BMP code point
+    const leadingEmoji = '🔥bc'; // length 4: [0..1] = 🔥, [2] = b, [3] = c
+    const safeLeading = applyMaskRanges(leadingEmoji, [{ start: 1, end: 3 }]);
+    assertEqual(safeLeading, '🔥*c', 'leading surrogate pair never split at start=1');
+    assertEqual(safeLeading.length, leadingEmoji.length, 'preserves exact UTF-16 length');
+
+    const trailingEmoji = 'ab🔥'; // length 4: [0] = a, [1] = b, [2..3] = 🔥
+    const safeTrailing = applyMaskRanges(trailingEmoji, [{ start: 1, end: 3 }]);
+    assertEqual(safeTrailing, 'a*🔥', 'trailing surrogate pair never split at end=3');
+    assertEqual(safeTrailing.length, trailingEmoji.length, 'preserves exact UTF-16 length');
   });
 
   console.log(`All ${passed} lyricCensor tests passed!`);

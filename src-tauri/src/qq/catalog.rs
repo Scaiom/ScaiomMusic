@@ -10,8 +10,8 @@ use crate::qq::models::{
     album_cover_url, derive_accent_color, is_valid_mid, normalize_image_url, singer_cover_url,
     song_cover_url, AlbumRef, AlbumSummary, ArtistDetail, ArtistRef, CommentItem,
     DiscoverCategory, DiscoverFeed, HomeFeed, LibraryData, PlaylistDetail, PlaylistSummary,
-    SearchResult, Song, ToplistSummary, ToplistTrackPreview, UserProfile, DEFAULT_AVATAR_URL,
-    DEFAULT_COVER_URL,
+    QqArchiveData, QqReportHighlight, SearchResult, Song, ToplistSummary, ToplistTrackPreview,
+    UserProfile, DEFAULT_AVATAR_URL, DEFAULT_COVER_URL,
 };
 
 /// 热歌榜官方 topId（用于未登录或推荐缺省时优雅填充每日推荐与漫游曲目）。
@@ -254,6 +254,271 @@ pub async fn fetch_user_profile(client: &QqMusicClient) -> Result<UserProfile, S
         signature,
         liked_count,
         platform: None,
+    })
+}
+
+/// QQ 音乐官方安全只读听歌档案提示说明。
+const QQ_ARCHIVE_READONLY_NOTE: &str =
+    "QQ 音乐为官方安全只读数据，播放次数与精确时长由 ScaiomMusic 本地与云同步全程记录。";
+
+/// 获取 QQ 音乐官方安全只读听歌档案（严格只读，不伪造任何播放上报接口）。
+///
+/// 未登录时返回 `logged_in: false` 的安全空结构，不抛出错误。
+pub async fn fetch_listening_archive(client: &QqMusicClient) -> Result<QqArchiveData, String> {
+    let cred = client.credential().await;
+    if !cred.is_valid() {
+        return Ok(QqArchiveData {
+            logged_in: false,
+            ..Default::default()
+        });
+    }
+
+    let uin_str = cred.effective_uin();
+    let mut nickname = cred.nickname.clone();
+    let mut avatar = cred.avatar.clone();
+    let mut is_vip = cred.is_vip;
+    let mut vip_level = cred.vip_level;
+    let mut music_level: u32 = 0;
+    let mut vip_score: u64 = 0;
+    let mut liked_count: u32 = 0;
+    let mut created_playlist_count: u32 = 0;
+    let mut fav_playlist_count: u32 = 0;
+    let mut euin = cred.encrypt_uin.clone();
+    let mut signature: Option<String> = None;
+    let mut gene_tags: Vec<String> = Vec::new();
+    let mut report_highlights: Vec<QqReportHighlight> = Vec::new();
+
+    // 当已持有 encrypt_uin 时，一次性并发执行全部 5 路只读查询；缺失时先补全 euin 再查后 3 路
+    let (vip_res, created_res, fav_res, report_res, homepage_res) = if !euin.is_empty() {
+        let vip_fut =
+            client.cgi_request("VipLogin.VipLoginInter", "vip_login_base", json!({}), false);
+        let created_fut = client.cgi_request(
+            "music.musicasset.PlaylistBaseRead",
+            "GetPlaylistByUin",
+            json!({ "uin": uin_str }),
+            false,
+        );
+        let fav_fut = client.cgi_request(
+            "music.musicasset.PlaylistFavRead",
+            "CgiGetPlaylistFavInfo",
+            json!({ "uin": euin, "offset": 0, "size": 1 }),
+            false,
+        );
+        let report_fut = client.cgi_request(
+            "music.recommend.UserProfileSettingSvr",
+            "GetProfileReport",
+            json!({ "VisitAccount": euin }),
+            false,
+        );
+        let homepage_fut = client.cgi_request(
+            "music.UnifiedHomepage.UnifiedHomepageSrv",
+            "GetHomepageHeader",
+            json!({ "uin": euin, "IsQueryTabDetail": 1 }),
+            false,
+        );
+        let (v, c, f, r, h) = tokio::join!(vip_fut, created_fut, fav_fut, report_fut, homepage_fut);
+        (v, c, Some(f), Some(r), Some(h))
+    } else {
+        let vip_fut =
+            client.cgi_request("VipLogin.VipLoginInter", "vip_login_base", json!({}), false);
+        let created_fut = client.cgi_request(
+            "music.musicasset.PlaylistBaseRead",
+            "GetPlaylistByUin",
+            json!({ "uin": uin_str }),
+            false,
+        );
+        let (v, c) = tokio::join!(vip_fut, created_fut);
+        (v, c, None, None, None)
+    };
+
+    if let Ok(ref vip_data) = vip_res {
+        let parsed = parse_vip_archive_metrics(vip_data);
+        is_vip = parsed.is_vip;
+        if parsed.vip_level > 0 {
+            vip_level = parsed.vip_level;
+        }
+        music_level = parsed.music_level;
+        vip_score = parsed.vip_score;
+    }
+
+    if let Ok(ref created_data) = created_res {
+        let summary = parse_created_playlist_stats(created_data);
+        liked_count = summary.liked_count;
+        created_playlist_count = summary.created_playlist_count;
+        if nickname.is_empty() && !summary.nickname.is_empty() {
+            nickname = summary.nickname;
+        }
+        if avatar.is_empty() && !summary.avatar.is_empty() {
+            avatar = summary.avatar;
+        }
+        if euin.is_empty() && !summary.encrypt_uin.is_empty() {
+            euin = summary.encrypt_uin;
+        }
+    }
+
+    // 若 euin 仍缺失，走只读经典主页接口补全 encrypt_uin（同时可补齐昵称/头像/红心数）
+    if euin.is_empty() {
+        let query = vec![
+            ("g_tk", cred.g_tk().to_string()),
+            ("format", "json".to_string()),
+            ("inCharset", "utf-8".to_string()),
+            ("outCharset", "utf-8".to_string()),
+            ("notice", "0".to_string()),
+            ("cid", "205360838".to_string()),
+            ("needNewCode", "0".to_string()),
+            ("loginUin", uin_str.clone()),
+            ("hostUin", "0".to_string()),
+            ("userid", uin_str.clone()),
+            ("reqfrom", "1".to_string()),
+        ];
+        if let Ok(resp) = client
+            .http_get_json(
+                "https://c6.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg",
+                &query,
+            )
+            .await
+        {
+            if let Some(data) = resp.get("data") {
+                if let Some(creator) = data.get("creator") {
+                    if nickname.is_empty() {
+                        let n = get_str(creator, &["nick", "nickname"]);
+                        if !n.is_empty() {
+                            nickname = n;
+                        }
+                    }
+                    if avatar.is_empty() {
+                        let pic = get_str(creator, &["headpic", "avatar", "headurl"]);
+                        if !pic.is_empty() {
+                            avatar = pic;
+                        }
+                    }
+                    let enc = get_str(creator, &["encrypt_uin", "encryptUin"]);
+                    if !enc.is_empty() {
+                        euin = enc;
+                    }
+                }
+                if liked_count == 0 {
+                    if let Some(first_my) = data
+                        .get("mymusic")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                    {
+                        let cnt = get_u64(first_my, &["num0", "songnum"]) as u32;
+                        if cnt > 0 {
+                            liked_count = cnt;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 延迟补查依赖 euin 的 3 路只读接口
+    let (fav_res, report_res, homepage_res) =
+        if fav_res.is_none() && report_res.is_none() && homepage_res.is_none() && !euin.is_empty() {
+            let fav_fut = client.cgi_request(
+                "music.musicasset.PlaylistFavRead",
+                "CgiGetPlaylistFavInfo",
+                json!({ "uin": euin, "offset": 0, "size": 1 }),
+                false,
+            );
+            let report_fut = client.cgi_request(
+                "music.recommend.UserProfileSettingSvr",
+                "GetProfileReport",
+                json!({ "VisitAccount": euin }),
+                false,
+            );
+            let homepage_fut = client.cgi_request(
+                "music.UnifiedHomepage.UnifiedHomepageSrv",
+                "GetHomepageHeader",
+                json!({ "uin": euin, "IsQueryTabDetail": 1 }),
+                false,
+            );
+            let (f, r, h) = tokio::join!(fav_fut, report_fut, homepage_fut);
+            (Some(f), Some(r), Some(h))
+        } else {
+            (fav_res, report_res, homepage_res)
+        };
+
+    if let Some(Ok(ref fav_data)) = fav_res {
+        let total = get_u64(fav_data, &["total", "totalNum", "total_num", "sum"]) as u32;
+        fav_playlist_count = if total > 0 {
+            total
+        } else {
+            fav_data
+                .get("v_list")
+                .and_then(Value::as_array)
+                .map(|a| a.len() as u32)
+                .unwrap_or(0)
+        };
+    }
+
+    if let Some(Ok(ref report_data)) = report_res {
+        let parsed = parse_qq_profile_report(report_data);
+        if parsed.signature.is_some() {
+            signature = parsed.signature;
+        }
+        if nickname.is_empty() && !parsed.nickname.is_empty() {
+            nickname = parsed.nickname;
+        }
+        if avatar.is_empty() && !parsed.avatar.is_empty() {
+            avatar = parsed.avatar;
+        }
+        gene_tags = parsed.gene_tags;
+        merge_unique_highlights(&mut report_highlights, parsed.report_highlights, 16);
+    }
+
+    if let Some(Ok(ref home_data)) = homepage_res {
+        apply_homepage_header(home_data, &mut nickname, &mut avatar, &mut euin);
+        if signature.is_none() {
+            let base = home_data
+                .pointer("/Info/BaseInfo")
+                .or_else(|| home_data.get("BaseInfo"))
+                .unwrap_or(home_data);
+            let sig = clean_text(&get_str(base, &["Signature", "signature", "Desc", "desc"]));
+            if !sig.is_empty() {
+                signature = Some(sig);
+            }
+        }
+        let tab_highlights = parse_homepage_tab_highlights(home_data);
+        merge_unique_highlights(&mut report_highlights, tab_highlights, 16);
+    }
+
+    let final_nickname = if nickname.trim().is_empty() {
+        format!("QQ音乐用户 {uin_str}")
+    } else {
+        clean_text(&nickname)
+    };
+    let final_avatar = normalize_image_url(&avatar, DEFAULT_AVATAR_URL);
+
+    if !euin.is_empty() && euin != cred.encrypt_uin {
+        let _ = client
+            .update_profile(
+                Some(final_nickname.clone()),
+                Some(final_avatar.clone()),
+                Some(is_vip),
+                Some(vip_level),
+                Some(euin),
+            )
+            .await;
+    }
+
+    Ok(QqArchiveData {
+        logged_in: true,
+        uin: uin_str,
+        nickname: final_nickname,
+        avatar: final_avatar,
+        is_vip,
+        vip_level,
+        music_level,
+        vip_score,
+        liked_count,
+        created_playlist_count,
+        fav_playlist_count,
+        signature,
+        gene_tags,
+        report_highlights,
+        note: Some(QQ_ARCHIVE_READONLY_NOTE.to_string()),
     })
 }
 
@@ -2019,7 +2284,7 @@ async fn search_all(
             "searchid": generate_search_id(),
             "query": keyword,
             "search_type": 1,
-            "num_per_page": 10,
+            "num_per_page": 16,
             "page_num": 1
         }),
         Some(desktop_comm),
@@ -2675,6 +2940,567 @@ fn apply_homepage_header(
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ParsedVipArchiveMetrics {
+    pub is_vip: bool,
+    pub vip_level: u32,
+    pub music_level: u32,
+    pub vip_score: u64,
+}
+
+/// 从 `VipLogin.VipLoginInter / vip_login_base` 响应提取会员状态、VIP 等级、音乐等级与成长值。
+pub(crate) fn parse_vip_archive_metrics(data: &Value) -> ParsedVipArchiveMetrics {
+    let (is_vip, combined_level) = parse_vip_info(data);
+    let identity = data.get("identity");
+    let userinfo = data.get("userinfo");
+
+    let id_level = identity
+        .map(|v| get_u64(v, &["level", "vip_level", "vipLevel"]))
+        .unwrap_or(0) as u32;
+    let music_level = userinfo
+        .map(|v| get_u64(v, &["music_level", "musicLevel", "level"]))
+        .unwrap_or_else(|| get_u64(data, &["music_level", "musicLevel"])) as u32;
+
+    let vip_level = if id_level > 0 {
+        id_level
+    } else if is_vip {
+        combined_level
+    } else {
+        0
+    };
+
+    let vip_score = userinfo
+        .map(|v| get_u64(v, &["score", "vip_score", "vipScore", "growth"]))
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            identity
+                .map(|v| get_u64(v, &["score", "vip_score", "vipScore", "growth"]))
+                .filter(|&n| n > 0)
+        })
+        .unwrap_or_else(|| get_u64(data, &["score", "vip_score", "vipScore"]));
+
+    ParsedVipArchiveMetrics {
+        is_vip,
+        vip_level,
+        music_level,
+        vip_score,
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ParsedCreatedPlaylistStats {
+    pub liked_count: u32,
+    pub created_playlist_count: u32,
+    pub nickname: String,
+    pub avatar: String,
+    pub encrypt_uin: String,
+}
+
+/// 从 `GetPlaylistByUin` 响应统计红心曲目数（`dirId == 201`）与有效自建歌单数量。
+pub(crate) fn parse_created_playlist_stats(data: &Value) -> ParsedCreatedPlaylistStats {
+    let mut stats = ParsedCreatedPlaylistStats::default();
+    let Some(list) = data.get("v_playlist").and_then(Value::as_array) else {
+        return stats;
+    };
+
+    for item in list {
+        let invalid = item
+            .get("invalid")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dir_id = get_u64(item, &["dirId", "dirid"]);
+        let dir_show = get_i64(item, &["dirShow", "dir_show"]).unwrap_or(1);
+
+        if dir_id == 201 {
+            stats.liked_count = get_u64(item, &["songNum", "songnum", "song_cnt"]) as u32;
+        } else if !invalid && dir_show != 0 {
+            stats.created_playlist_count = stats.created_playlist_count.saturating_add(1);
+        }
+
+        if stats.nickname.is_empty() {
+            let n = get_str(item, &["nick", "nickname"]);
+            if !n.is_empty() {
+                stats.nickname = n;
+            }
+        }
+        if stats.avatar.is_empty() {
+            let pic = get_str(item, &["avatar", "headurl"]);
+            if !pic.is_empty() {
+                stats.avatar = pic;
+            }
+        }
+        if stats.encrypt_uin.is_empty() {
+            let candidate = get_str(item, &["uin", "encrypt_uin", "encryptUin"]);
+            if !candidate.is_empty() && !candidate.chars().all(|c| c.is_ascii_digit()) {
+                stats.encrypt_uin = candidate;
+            }
+        }
+    }
+
+    stats
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ParsedQqProfileReport {
+    pub signature: Option<String>,
+    pub nickname: String,
+    pub avatar: String,
+    pub gene_tags: Vec<String>,
+    pub report_highlights: Vec<QqReportHighlight>,
+}
+
+/// 容错解析 `UserProfileSettingSvr / GetProfileReport`：提取签名、音乐基因标签与听歌报告卡片。
+pub(crate) fn parse_qq_profile_report(data: &Value) -> ParsedQqProfileReport {
+    let mut out = ParsedQqProfileReport::default();
+
+    if let Some(card) = data
+        .get("UserInfoCard")
+        .or_else(|| data.get("userInfoCard"))
+    {
+        let sig = clean_text(&get_str(card, &["Signature", "signature", "Desc", "desc"]));
+        if !sig.is_empty() {
+            out.signature = Some(sig);
+        }
+        out.nickname = clean_text(&get_str(card, &["NickName", "nickName", "Nick", "nick"]));
+        out.avatar = get_str(card, &["HeadUrl", "headUrl", "Avatar", "avatar"]);
+
+        if let Some(prefs) = card
+            .get("Preferences")
+            .or_else(|| card.get("preferences"))
+            .or_else(|| card.get("MusicGene"))
+            .or_else(|| card.get("GeneTags"))
+        {
+            out.gene_tags = extract_gene_tags(prefs);
+        }
+    }
+
+    if out.gene_tags.is_empty() {
+        if let Some(prefs) = data
+            .get("Preferences")
+            .or_else(|| data.get("preferences"))
+            .or_else(|| data.get("MusicGene"))
+        {
+            out.gene_tags = extract_gene_tags(prefs);
+        }
+    }
+
+    let report_node = data
+        .pointer("/ListeningReport/Report")
+        .or_else(|| data.pointer("/listeningReport/report"))
+        .or_else(|| data.get("ListeningReport"))
+        .or_else(|| data.get("Report"));
+    if let Some(node) = report_node {
+        out.report_highlights = extract_report_highlights(node);
+    }
+
+    out
+}
+
+/// 容错从字符串 / 数组 / 嵌套对象中提取并去重 QQ 音乐偏好基因标签。
+pub(crate) fn extract_gene_tags(val: &Value) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    collect_gene_tags_recursive(val, 0, &mut tags, &mut seen);
+    tags
+}
+
+fn push_gene_tag(raw: &str, tags: &mut Vec<String>, seen: &mut HashSet<String>) {
+    if tags.len() >= 24 {
+        return;
+    }
+    for segment in raw.split(['、', ',', '，', ';', '；', '|']) {
+        if tags.len() >= 24 {
+            break;
+        }
+        let cleaned = clean_text(segment);
+        let trimmed = cleaned.trim().trim_start_matches('#').trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 24 {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("//")
+            || trimmed.chars().all(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        if seen.insert(lower) {
+            tags.push(trimmed.to_string());
+        }
+    }
+}
+
+fn collect_gene_tags_recursive(
+    val: &Value,
+    depth: usize,
+    tags: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    if depth > 4 || tags.len() >= 24 {
+        return;
+    }
+    match val {
+        Value::String(s) => push_gene_tag(s, tags, seen),
+        Value::Array(arr) => {
+            for item in arr {
+                collect_gene_tags_recursive(item, depth + 1, tags, seen);
+            }
+        }
+        Value::Object(map) => {
+            const LABEL_KEYS: &[&str] = &[
+                "TagName", "tagName", "Name", "name", "Title", "title", "Label", "label", "Text",
+                "text", "Tag", "tag", "Genre", "genre", "Desc", "desc", "Value", "value",
+            ];
+            let mut matched_label = false;
+            for key in LABEL_KEYS {
+                if let Some(Value::String(s)) = map.get(*key) {
+                    push_gene_tag(s, tags, seen);
+                    matched_label = true;
+                }
+            }
+            // 先优先遍历常见核心偏好容器键，保证主流流派/情绪标签排在前面
+            const PRIORITY_CONTAINER_KEYS: &[&str] = &[
+                "Styles", "styles", "Genres", "genres", "Tags", "tags", "Mood", "mood", "Moods",
+                "moods", "List", "list", "Items", "items",
+            ];
+            for key in PRIORITY_CONTAINER_KEYS {
+                if let Some(v) = map.get(*key) {
+                    if matches!(v, Value::Array(_) | Value::Object(_) | Value::String(_)) {
+                        collect_gene_tags_recursive(v, depth + 1, tags, seen);
+                    }
+                }
+            }
+            // 再遍历其余非元数据字段，确保未知结构也能容错提取
+            for (k, v) in map {
+                if PRIORITY_CONTAINER_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                let kl = k.to_ascii_lowercase();
+                if matches!(
+                    kl.as_str(),
+                    "id" | "tagid"
+                        | "type"
+                        | "icon"
+                        | "iconurl"
+                        | "pic"
+                        | "picurl"
+                        | "url"
+                        | "jumpurl"
+                        | "scheme"
+                        | "color"
+                        | "bgcolor"
+                        | "code"
+                        | "ret"
+                ) {
+                    continue;
+                }
+                if matched_label && matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_))
+                {
+                    continue;
+                }
+                if matches!(v, Value::Array(_) | Value::Object(_) | Value::String(_)) {
+                    collect_gene_tags_recursive(v, depth + 1, tags, seen);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 容错提取 `ListeningReport.Report` 中的报告摘要卡片。
+pub(crate) fn extract_report_highlights(val: &Value) -> Vec<QqReportHighlight> {
+    let mut out: Vec<QqReportHighlight> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    collect_report_highlights_recursive(val, 0, &mut out, &mut seen);
+    out
+}
+
+fn value_to_display_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let cleaned = clean_text(s);
+            let lower = cleaned.to_ascii_lowercase();
+            if cleaned.is_empty()
+                || lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("//")
+            {
+                None
+            } else {
+                Some(cleaned)
+            }
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn first_display_field(obj: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(v) = obj.get(*key) {
+            if let Some(s) = value_to_display_string(v) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn try_parse_highlight_object(obj: &Value) -> Option<QqReportHighlight> {
+    if !obj.is_object() {
+        return None;
+    }
+
+    let title = first_display_field(
+        obj,
+        &[
+            "Title",
+            "title",
+            "CardTitle",
+            "cardTitle",
+            "TabName",
+            "tabName",
+            "Name",
+            "name",
+            "Label",
+            "label",
+            "Header",
+            "header",
+        ],
+    );
+
+    let mut value = first_display_field(
+        obj,
+        &[
+            "Value",
+            "value",
+            "Count",
+            "count",
+            "Num",
+            "num",
+            "Total",
+            "total",
+            "Text",
+            "text",
+            "Content",
+            "content",
+            "MainText",
+            "mainText",
+            "Score",
+            "score",
+        ],
+    );
+
+    let unit = first_display_field(obj, &["Unit", "unit"]);
+    if let (Some(ref mut v), Some(u)) = (&mut value, unit) {
+        if !v.ends_with(&u) {
+            v.push_str(&u);
+        }
+    }
+
+    let desc_or_sub = first_display_field(
+        obj,
+        &[
+            "SubTitle",
+            "subTitle",
+            "Subtitle",
+            "subtitle",
+            "Desc",
+            "desc",
+            "Description",
+            "description",
+            "Tip",
+            "tip",
+            "Extra",
+            "extra",
+            "Content",
+            "content",
+            "Text",
+            "text",
+        ],
+    );
+
+    match (title, value, desc_or_sub) {
+        (Some(t), Some(v), sub) => {
+            let clean_sub = sub.filter(|s| s != &t && s != &v);
+            Some(QqReportHighlight {
+                title: t,
+                value: v,
+                subtitle: clean_sub,
+            })
+        }
+        (Some(t), None, Some(v)) if v != t => Some(QqReportHighlight {
+            title: t,
+            value: v,
+            subtitle: None,
+        }),
+        _ => None,
+    }
+}
+
+fn collect_report_highlights_recursive(
+    val: &Value,
+    depth: usize,
+    out: &mut Vec<QqReportHighlight>,
+    seen: &mut HashSet<(String, String)>,
+) {
+    if depth > 4 || out.len() >= 16 {
+        return;
+    }
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                collect_report_highlights_recursive(item, depth + 1, out, seen);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(card) = try_parse_highlight_object(val) {
+                let key = (card.title.clone(), card.value.clone());
+                if seen.insert(key) {
+                    out.push(card);
+                }
+            }
+            for (k, v) in map {
+                if matches!(v, Value::Array(_) | Value::Object(_)) {
+                    let kl = k.to_ascii_lowercase();
+                    if matches!(kl.as_str(), "icon" | "pic" | "style" | "ui" | "action") {
+                        continue;
+                    }
+                    collect_report_highlights_recursive(v, depth + 1, out, seen);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 从 `GetHomepageHeader` 响应的 `TabDetail` 容错提取可见个人主页统计摘要。
+pub(crate) fn parse_homepage_tab_highlights(data: &Value) -> Vec<QqReportHighlight> {
+    let tab_node = data
+        .get("TabDetail")
+        .or_else(|| data.get("tabDetail"))
+        .or_else(|| data.pointer("/Info/TabDetail"))
+        .or_else(|| data.pointer("/Info/BaseInfo/TabDetail"));
+    let Some(node) = tab_node else {
+        return Vec::new();
+    };
+    extract_report_highlights(node)
+}
+
+fn merge_unique_highlights(
+    target: &mut Vec<QqReportHighlight>,
+    incoming: Vec<QqReportHighlight>,
+    max_len: usize,
+) {
+    let mut seen_titles: HashSet<String> = target
+        .iter()
+        .map(|h| h.title.to_ascii_lowercase())
+        .collect();
+    for item in incoming {
+        if target.len() >= max_len {
+            break;
+        }
+        if seen_titles.insert(item.title.to_ascii_lowercase()) {
+            target.push(item);
+        }
+    }
+}
+
+fn extract_parenthetical_aliases(raw: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' => stack.push((')', idx + ch.len_utf8())),
+            '（' => stack.push(('）', idx + ch.len_utf8())),
+            '[' => stack.push((']', idx + ch.len_utf8())),
+            '【' => stack.push(('】', idx + ch.len_utf8())),
+            ')' | '）' | ']' | '】' => {
+                if let Some(&(expected, start)) = stack.last() {
+                    if expected == ch {
+                        stack.pop();
+                        if stack.is_empty() && start < idx {
+                            let inner = raw[start..idx].trim();
+                            if !inner.is_empty() {
+                                results.push(inner.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    results
+}
+
+fn push_unique_qq_alias(target: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {
+    let cleaned = clean_text(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let key = trimmed.to_lowercase();
+    if seen.insert(key) {
+        target.push(trimmed.to_string());
+    }
+    if trimmed.contains(['/', '|', '、', ';', '；', ',', '，']) {
+        for part in trimmed.split(['/', '|', '、', ';', '；', ',', '，']) {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let p_key = p.to_lowercase();
+            if seen.insert(p_key) {
+                target.push(p.to_string());
+            }
+        }
+    }
+}
+
+fn extract_qq_artist_aliases(item: Option<&Value>, display_name: &str) -> Option<Vec<String>> {
+    let mut aliases: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let trimmed_name = display_name.trim();
+    if !trimmed_name.is_empty() {
+        seen.insert(trimmed_name.to_lowercase());
+    }
+
+    for seg in extract_parenthetical_aliases(trimmed_name) {
+        push_unique_qq_alias(&mut aliases, &mut seen, &seg);
+    }
+
+    if let Some(obj) = item {
+        for key in [
+            "other_name",
+            "otherName",
+            "foreign_name",
+            "foreignName",
+            "alias",
+            "aliases",
+            "trans_name",
+            "transName",
+            "trans",
+            "title_extra",
+        ] {
+            if let Some(val) = obj.get(key) {
+                if let Some(arr) = val.as_array() {
+                    for entry in arr {
+                        if let Some(s) = entry.as_str() {
+                            push_unique_qq_alias(&mut aliases, &mut seen, s);
+                        }
+                    }
+                } else if let Some(s) = val.as_str() {
+                    push_unique_qq_alias(&mut aliases, &mut seen, s);
+                }
+            }
+        }
+    }
+
+    (!aliases.is_empty()).then_some(aliases)
+}
+
 fn parse_artists(val: Option<&Value>) -> Vec<ArtistRef> {
     let Some(arr) = val.and_then(Value::as_array) else {
         return Vec::new();
@@ -2701,16 +3527,38 @@ fn parse_artists(val: Option<&Value>) -> Vec<ArtistRef> {
             } else {
                 None
             };
+            let resolved_name = if name.is_empty() {
+                "未知歌手".to_string()
+            } else {
+                name
+            };
+            let aliases = extract_qq_artist_aliases(Some(item), &resolved_name);
+            let song_count_raw = get_u64(
+                item,
+                &[
+                    "songNum",
+                    "song_num",
+                    "songCount",
+                    "song_count",
+                    "musicNum",
+                    "music_num",
+                ],
+            );
+            let album_count_raw = get_u64(
+                item,
+                &["albumNum", "album_num", "albumCount", "album_count"],
+            );
             Some(ArtistRef {
                 id,
                 mid,
-                name: if name.is_empty() {
-                    "未知歌手".to_string()
-                } else {
-                    name
-                },
+                name: resolved_name,
                 avatar,
                 platform: None,
+                aliases,
+                song_count: (song_count_raw > 0)
+                    .then_some(song_count_raw.min(u32::MAX as u64) as u32),
+                album_count: (album_count_raw > 0)
+                    .then_some(album_count_raw.min(u32::MAX as u64) as u32),
             })
         })
         .collect()
@@ -2753,16 +3601,21 @@ pub(crate) fn parse_song(val: &Value) -> Option<Song> {
         let flat_name = clean_text(&get_str(node, &["singerName", "singer_name"]));
         let flat_mid = get_str(node, &["singerMid", "singer_mid"]);
         if !flat_name.is_empty() || !flat_mid.is_empty() {
+            let resolved_name = if flat_name.is_empty() {
+                "未知歌手".to_string()
+            } else {
+                flat_name
+            };
+            let aliases = extract_qq_artist_aliases(None, &resolved_name);
             artists.push(ArtistRef {
                 id: 0,
                 mid: flat_mid.clone(),
-                name: if flat_name.is_empty() {
-                    "未知歌手".to_string()
-                } else {
-                    flat_name
-                },
+                name: resolved_name,
                 avatar: is_valid_mid(&flat_mid).then(|| singer_cover_url(&flat_mid)),
                 platform: None,
+                aliases,
+                song_count: None,
+                album_count: None,
             });
         }
     }
@@ -4810,5 +5663,172 @@ mod tests {
             legacy_titles,
             vec!["Disc 1 Song 1", "Disc 1 Song 2", "Disc 2 Song 1"]
         );
+    }
+
+    #[test]
+    fn test_parse_qq_vip_archive_metrics_and_created_playlist_stats() {
+        let vip_payload = json!({
+            "svip": 1,
+            "identity": { "vip": 1, "level": 8 },
+            "userinfo": { "music_level": 6, "score": 68420 }
+        });
+        let metrics = parse_vip_archive_metrics(&vip_payload);
+        assert!(metrics.is_vip);
+        assert_eq!(metrics.vip_level, 8);
+        assert_eq!(metrics.music_level, 6);
+        assert_eq!(metrics.vip_score, 68_420);
+
+        let pl_payload = json!({
+            "v_playlist": [
+                {
+                    "dirId": 201,
+                    "dirShow": 1,
+                    "songNum": 356,
+                    "nick": "Scaiom",
+                    "avatar": "https://thirdqq.qlogo.cn/head.jpg",
+                    "encrypt_uin": "oK-z7e6q"
+                },
+                { "dirId": 1, "dirShow": 1, "songNum": 20, "invalid": false },
+                { "dirId": 2, "dirShow": 1, "songNum": 15, "invalid": false },
+                { "dirId": 205, "dirShow": 0, "songNum": 5, "invalid": false },
+                { "dirId": 3, "dirShow": 1, "songNum": 0, "invalid": true }
+            ]
+        });
+        let pl_stats = parse_created_playlist_stats(&pl_payload);
+        assert_eq!(pl_stats.liked_count, 356);
+        assert_eq!(pl_stats.created_playlist_count, 2);
+        assert_eq!(pl_stats.nickname, "Scaiom");
+        assert_eq!(pl_stats.encrypt_uin, "oK-z7e6q");
+    }
+
+    #[test]
+    fn test_parse_qq_profile_report_gene_tags_and_homepage_tab_highlights() {
+        let report_payload = json!({
+            "UserInfoCard": {
+                "NickName": "雾枝乐迷",
+                "HeadUrl": "http://thirdqq.qlogo.cn/a.jpg",
+                "Signature": "在深夜循环 &amp; 听歌",
+                "Preferences": {
+                    "Styles": ["华语流行", { "TagName": "ACG", "TagId": 1024, "IconUrl": "https://y.qq.com/i.png" }],
+                    "Mood": "深夜治愈、复古爵士",
+                    "Extra": [
+                        { "Name": "ACG" },
+                        { "Title": "日系摇滚" },
+                        "999999"
+                    ]
+                }
+            },
+            "ListeningReport": {
+                "Report": [
+                    {
+                        "Title": "本周听歌",
+                        "Count": 48,
+                        "Unit": "首",
+                        "SubTitle": "比上周多听 12 首"
+                    },
+                    {
+                        "Name": "最爱曲风",
+                        "Value": "华语流行",
+                        "Desc": "占近期播放 64%"
+                    },
+                    {
+                        "Title": "最常听时段",
+                        "Desc": "深夜 23:00 - 02:00"
+                    }
+                ]
+            }
+        });
+
+        let parsed = parse_qq_profile_report(&report_payload);
+        assert_eq!(parsed.nickname, "雾枝乐迷");
+        assert_eq!(parsed.signature.as_deref(), Some("在深夜循环 & 听歌"));
+        assert_eq!(
+            parsed.gene_tags,
+            vec!["华语流行", "ACG", "深夜治愈", "复古爵士", "日系摇滚"]
+        );
+        assert_eq!(parsed.report_highlights.len(), 3);
+        assert_eq!(parsed.report_highlights[0].title, "本周听歌");
+        assert_eq!(parsed.report_highlights[0].value, "48首");
+        assert_eq!(
+            parsed.report_highlights[0].subtitle.as_deref(),
+            Some("比上周多听 12 首")
+        );
+        assert_eq!(parsed.report_highlights[1].title, "最爱曲风");
+        assert_eq!(parsed.report_highlights[1].value, "华语流行");
+        assert_eq!(
+            parsed.report_highlights[1].subtitle.as_deref(),
+            Some("占近期播放 64%")
+        );
+        assert_eq!(parsed.report_highlights[2].title, "最常听时段");
+        assert_eq!(parsed.report_highlights[2].value, "深夜 23:00 - 02:00");
+
+        let homepage_payload = json!({
+            "TabDetail": {
+                "TabList": [
+                    { "TabName": "关注", "Num": 28, "Desc": "已关注歌手与乐迷" },
+                    { "TabName": "本周听歌", "Num": 99 }
+                ]
+            }
+        });
+        let tab_highlights = parse_homepage_tab_highlights(&homepage_payload);
+        assert_eq!(tab_highlights.len(), 2);
+        assert_eq!(tab_highlights[0].title, "关注");
+        assert_eq!(tab_highlights[0].value, "28");
+
+        let mut merged = parsed.report_highlights;
+        merge_unique_highlights(&mut merged, tab_highlights, 16);
+        // "本周听歌" 已存在应自动去重，仅新增 "关注"
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[3].title, "关注");
+    }
+
+    #[test]
+    fn test_parse_qq_search_artists_aliases_and_counts() {
+        let resp = json!({
+            "meta": { "nextpage": 2, "sum": 2 },
+            "body": {
+                "singer": {
+                    "list": [
+                        {
+                            "singerID": 4558,
+                            "singerMID": "0025NhlN2yWrP4",
+                            "singerName": "周杰伦 (Jay Chou)",
+                            "other_name": "Jay Chou / 周董",
+                            "songNum": 688,
+                            "albumNum": 46
+                        },
+                        {
+                            "singerID": 90001,
+                            "singerMID": "0099obscure",
+                            "singerName": "JAY",
+                            "song_num": 3,
+                            "album_num": 1
+                        }
+                    ]
+                }
+            }
+        });
+
+        let parsed = parse_search_by_type_response("JAY", 1, &resp);
+        let artists = parsed.artists.expect("artists should be present");
+        assert_eq!(artists.len(), 2);
+        assert_eq!(artists[0].name, "周杰伦 (Jay Chou)");
+        assert_eq!(
+            artists[0].aliases.as_deref(),
+            Some(
+                &[
+                    "Jay Chou".to_string(),
+                    "Jay Chou / 周董".to_string(),
+                    "周董".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(artists[0].song_count, Some(688));
+        assert_eq!(artists[0].album_count, Some(46));
+
+        assert_eq!(artists[1].name, "JAY");
+        assert_eq!(artists[1].aliases, None);
+        assert_eq!(artists[1].song_count, Some(3));
+        assert_eq!(artists[1].album_count, Some(1));
     }
 }

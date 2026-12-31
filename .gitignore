@@ -12,16 +12,8 @@ src-tauri/target/
 # Reference Screenshots & Local Assets
 references/
 
-# Secrets, Local Credentials & Runtime Caches
+# Secrets & Local Credentials
 credential.json
-netease_credential.json
-qqmusic_ekey_cache.json
-lyrics_cache/
-amll_offline_ttml/
-wallpapers/
-*.db
-*.sqlite
-*.sqlite3
 .env
 .env.*
 

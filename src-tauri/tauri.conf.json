@@ -20,6 +20,7 @@
         "minHeight": 680,
         "decorations": false,
         "transparent": false,
+        "backgroundColor": "#0b0d14",
         "resizable": true,
         "center": true
       }
@@ -31,6 +32,14 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "Music",
+    "shortDescription": "ScaiomMusic 双平台无损音乐与沉浸歌词桌面客户端",
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

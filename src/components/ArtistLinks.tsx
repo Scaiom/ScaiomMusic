@@ -2,6 +2,11 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import { ChevronRight, Users } from 'lucide-react';
+import {
+  POPOVER_EXIT_TRANSITION,
+  SPRING_POPOVER,
+  useAppReducedMotion,
+} from '../constants/motion';
 import { usePlayerStore } from '../store/playerStore';
 import type { ArtistRef, ArtistTarget, MusicPlatform } from '../types/music';
 
@@ -50,14 +55,15 @@ export const ArtistLinks: React.FC<ArtistLinksProps> = ({
   platform,
   className = '',
   linkClassName = 'hover:text-[var(--text-primary)] hover:underline underline-offset-2 transition-colors',
-  separatorClassName = 'opacity-55',
+  separatorClassName = 'opacity-45',
   onNavigate,
   maxVisible,
   wrapNames = false,
-  overflowBadgeClassName = 'bg-white/[0.15] hover:bg-white/[0.26] border border-white/[0.2] text-white/90 hover:text-white backdrop-blur-md',
+  overflowBadgeClassName = 'bg-[var(--glass-bg)] hover:bg-[var(--glass-bg-hover)] active:bg-[var(--glass-bg-active)] border border-[var(--glass-border-strong)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] backdrop-blur-md',
   popoverPlacement = 'top',
 }) => {
   const openArtist = usePlayerStore((s) => s.openArtist);
+  const prefersReducedMotion = useAppReducedMotion();
 
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [popoverCoords, setPopoverCoords] = useState<PopoverCoords | null>(null);
@@ -90,8 +96,15 @@ export const ArtistLinks: React.FC<ArtistLinksProps> = ({
     }));
   }, [artists, artistText, artistMid, platform]);
 
-  const hasLimit = typeof maxVisible === 'number' && maxVisible > 0;
-  const visibleItems = hasLimit ? items.slice(0, maxVisible) : items;
+  // 单行模式（wrapNames=false）默认优雅折叠超限合作歌手（最多直接展示 3 位 + 双主题 +N 胶囊），同时完全尊重外部显式传入的 maxVisible
+  const resolvedLimit =
+    typeof maxVisible === 'number' && maxVisible > 0
+      ? maxVisible
+      : !wrapNames
+        ? 3
+        : undefined;
+  const hasLimit = typeof resolvedLimit === 'number' && resolvedLimit > 0;
+  const visibleItems = hasLimit ? items.slice(0, resolvedLimit) : items;
   const hiddenCount = hasLimit ? Math.max(0, items.length - visibleItems.length) : 0;
 
   const itemsIdentity = React.useMemo(
@@ -195,23 +208,20 @@ export const ArtistLinks: React.FC<ArtistLinksProps> = ({
     [onNavigate, openArtist]
   );
 
+  const stopPointerPropagation = useCallback((e: React.PointerEvent) => {
+    e.stopPropagation();
+  }, []);
+
   if (items.length === 0) {
     return <span className={className}>{artistText || '未知歌手'}</span>;
   }
 
-  const containerClass = wrapNames
-    ? `inline-flex max-w-full flex-wrap items-center gap-y-[0.18em] ${className}`
-    : `inline-flex max-w-full items-center truncate ${className}`;
-
-  return (
-    <>
-      <span className={containerClass}>
-        {visibleItems.map((artist, idx) => {
-          const isLastVisible = idx === visibleItems.length - 1;
-          const showSlashAfter = wrapNames && !isLastVisible;
-          const showSlashBefore = !wrapNames && idx > 0;
-
-          if (wrapNames) {
+  if (wrapNames) {
+    return (
+      <>
+        <span className={`inline-flex max-w-full flex-wrap items-center gap-y-[0.18em] ${className}`}>
+          {visibleItems.map((artist, idx) => {
+            const isLastVisible = idx === visibleItems.length - 1;
             return (
               <span
                 key={`${artist.mid || artist.name}-${idx}`}
@@ -219,6 +229,7 @@ export const ArtistLinks: React.FC<ArtistLinksProps> = ({
               >
                 <button
                   type="button"
+                  onPointerDown={stopPointerPropagation}
                   onClick={(e) => handleSelectArtist(artist, e)}
                   onDoubleClick={(e) => e.stopPropagation()}
                   title={`查看歌手：${artist.name}`}
@@ -226,7 +237,7 @@ export const ArtistLinks: React.FC<ArtistLinksProps> = ({
                 >
                   {artist.name}
                 </button>
-                {showSlashAfter && (
+                {!isLastVisible && (
                   <span
                     aria-hidden="true"
                     className={`mx-[0.34em] shrink-0 select-none ${separatorClassName}`}
@@ -236,32 +247,183 @@ export const ArtistLinks: React.FC<ArtistLinksProps> = ({
                 )}
               </span>
             );
-          }
+          })}
 
-          return (
-            <React.Fragment key={`${artist.mid || artist.name}-${idx}`}>
-              {showSlashBefore && (
-                <span aria-hidden="true" className={`mx-1 shrink-0 ${separatorClassName}`}>
-                  /
-                </span>
+          {hiddenCount > 0 && (
+            <button
+              ref={badgeRef}
+              type="button"
+              onPointerDown={stopPointerPropagation}
+              onClick={(e) => {
+                e.stopPropagation();
+                setPopoverOpen((v) => !v);
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
+              aria-haspopup="dialog"
+              aria-expanded={popoverOpen}
+              aria-label={`展开查看全部 ${items.length} 位歌手`}
+              title={`查看全部 ${items.length} 位歌手`}
+              className={`btn-press btn-press-icon inline-flex items-center justify-center rounded-full ml-[0.45em] px-[0.55em] py-[0.08em] text-[0.76em] font-semibold leading-[1.35] shrink-0 tabular-nums transition-colors ${overflowBadgeClassName}`}
+            >
+              +{hiddenCount}
+            </button>
+          )}
+        </span>
+
+        {typeof document !== 'undefined' &&
+          createPortal(
+            <AnimatePresence>
+              {popoverOpen && popoverCoords && (
+                <motion.div
+                  ref={popoverRef}
+                  key="artist-links-all-popover"
+                  role="dialog"
+                  aria-label="全部歌手列表"
+                  initial={
+                    prefersReducedMotion
+                      ? { opacity: 0 }
+                      : {
+                          opacity: 0,
+                          scale: 0.96,
+                          y: popoverCoords.origin === 'bottom left' ? 6 : -6,
+                        }
+                  }
+                  animate={
+                    prefersReducedMotion
+                      ? { opacity: 1 }
+                      : { opacity: 1, scale: 1, y: 0 }
+                  }
+                  exit={
+                    prefersReducedMotion
+                      ? { opacity: 0, transition: { duration: 0.08 } }
+                      : {
+                          opacity: 0,
+                          scale: 0.96,
+                          y: popoverCoords.origin === 'bottom left' ? 4 : -4,
+                          transition: POPOVER_EXIT_TRANSITION,
+                        }
+                  }
+                  transition={
+                    prefersReducedMotion ? { duration: 0.08 } : SPRING_POPOVER
+                  }
+                  onPointerDown={stopPointerPropagation}
+                  onClick={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  style={{
+                    position: 'fixed',
+                    left: `${popoverCoords.left}px`,
+                    top:
+                      popoverCoords.top !== undefined
+                        ? `${popoverCoords.top}px`
+                        : undefined,
+                    bottom:
+                      popoverCoords.bottom !== undefined
+                        ? `${popoverCoords.bottom}px`
+                        : undefined,
+                    width: `${POPOVER_WIDTH}px`,
+                    transformOrigin: popoverCoords.origin,
+                    background: 'var(--glass-popover-bg)',
+                    border: '1px solid var(--glass-border-strong)',
+                    backdropFilter: 'blur(36px) saturate(190%)',
+                    WebkitBackdropFilter: 'blur(36px) saturate(190%)',
+                    boxShadow: 'var(--glass-highlight), var(--glass-shadow-float)',
+                    color: 'var(--text-primary)',
+                  }}
+                  className="z-[9990] rounded-2xl overflow-hidden"
+                >
+                  <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-[var(--glass-border)]">
+                    <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                      <Users
+                        className="w-3.5 h-3.5 text-[var(--text-secondary)]"
+                        strokeWidth={1.75}
+                      />
+                      <span>全部歌手</span>
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-[var(--glass-bg)] border border-[var(--glass-border)] text-[11px] font-medium text-[var(--text-secondary)] tabular-nums">
+                      {items.length} 位
+                    </span>
+                  </div>
+
+                  <div className="max-h-[264px] overflow-y-auto p-1.5 space-y-0.5">
+                    {items.map((artist, idx) => (
+                      <button
+                        key={`popover-${artist.mid || artist.name}-${idx}`}
+                        type="button"
+                        onPointerDown={stopPointerPropagation}
+                        onClick={(e) => handleSelectArtist(artist, e)}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        title={`前往歌手主页：${artist.name}`}
+                        className="group/item btn-press w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--glass-bg-hover)] active:bg-[var(--glass-bg-active)]"
+                      >
+                        <span className="inline-flex items-center gap-2 min-w-0 flex-1">
+                          <span className="w-5 h-5 rounded-full bg-[var(--glass-bg)] border border-[var(--glass-border)] text-[10.5px] font-semibold text-[var(--text-secondary)] group-hover/item:bg-[var(--glass-bg-active)] group-hover/item:text-[var(--text-primary)] inline-flex items-center justify-center shrink-0 tabular-nums transition-colors duration-150">
+                            {idx + 1}
+                          </span>
+                          <span className="truncate font-medium">
+                            {artist.name}
+                          </span>
+                        </span>
+                        <ChevronRight
+                          strokeWidth={1.8}
+                          className="w-3.5 h-3.5 text-[var(--text-tertiary)] group-hover/item:text-[var(--text-primary)] group-hover/item:translate-x-0.5 shrink-0 transition-[color,opacity,transform] duration-150 ease-lyric"
+                        />
+                      </button>
+                    ))}
+                  </div>
+                </motion.div>
               )}
-              <button
-                type="button"
-                onClick={(e) => handleSelectArtist(artist, e)}
-                onDoubleClick={(e) => e.stopPropagation()}
-                title={`查看歌手：${artist.name}`}
-                className={`inline truncate text-left cursor-pointer focus:outline-none ${linkClassName}`}
-              >
-                {artist.name}
-              </button>
-            </React.Fragment>
-          );
-        })}
+            </AnimatePresence>,
+            document.body
+          )}
+      </>
+    );
+  }
+
+  const isMultiVisible = visibleItems.length > 1;
+
+  return (
+    <>
+      <span className={`inline-flex max-w-full min-w-0 items-center ${className}`}>
+        <span className="inline-flex min-w-0 flex-1 items-center overflow-hidden">
+          {visibleItems.map((artist, idx) => {
+            const showSlashBefore = idx > 0;
+            // 主歌手优先保留可读宽度 min-w-[3.2em]（低收缩权重），协作者保底 min-w-[2.2em]，彻底根治 "... / ..." 挤压死穴
+            const minWidthFloorClass = !isMultiVisible
+              ? 'min-w-0 shrink'
+              : idx === 0
+                ? 'shrink-[0.45] min-w-[min(3.2em,55%)]'
+                : 'shrink min-w-[min(2.2em,28%)]';
+
+            return (
+              <React.Fragment key={`${artist.mid || artist.name}-${idx}`}>
+                {showSlashBefore && (
+                  <span
+                    aria-hidden="true"
+                    className={`mx-[0.26em] shrink-0 select-none ${separatorClassName}`}
+                  >
+                    /
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onPointerDown={stopPointerPropagation}
+                  onClick={(e) => handleSelectArtist(artist, e)}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  title={`查看歌手：${artist.name}`}
+                  className={`inline truncate text-left cursor-pointer focus:outline-none ${minWidthFloorClass} ${linkClassName}`}
+                >
+                  {artist.name}
+                </button>
+              </React.Fragment>
+            );
+          })}
+        </span>
 
         {hiddenCount > 0 && (
           <button
             ref={badgeRef}
             type="button"
+            onPointerDown={stopPointerPropagation}
             onClick={(e) => {
               e.stopPropagation();
               setPopoverOpen((v) => !v);
@@ -271,7 +433,7 @@ export const ArtistLinks: React.FC<ArtistLinksProps> = ({
             aria-expanded={popoverOpen}
             aria-label={`展开查看全部 ${items.length} 位歌手`}
             title={`查看全部 ${items.length} 位歌手`}
-            className={`btn-press inline-flex items-center justify-center rounded-full ml-[0.45em] px-[0.55em] py-[0.08em] text-[0.76em] font-semibold leading-[1.35] shrink-0 tabular-nums transition-colors ${overflowBadgeClassName}`}
+            className={`btn-press btn-press-icon inline-flex items-center justify-center rounded-full ml-[0.38em] px-[0.52em] py-[0.06em] text-[0.76em] font-semibold leading-[1.35] shrink-0 tabular-nums transition-colors ${overflowBadgeClassName}`}
           >
             +{hiddenCount}
           </button>
@@ -287,18 +449,34 @@ export const ArtistLinks: React.FC<ArtistLinksProps> = ({
                 key="artist-links-all-popover"
                 role="dialog"
                 aria-label="全部歌手列表"
-                initial={{
-                  opacity: 0,
-                  scale: 0.94,
-                  y: popoverCoords.origin === 'bottom left' ? 6 : -6,
-                }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{
-                  opacity: 0,
-                  scale: 0.95,
-                  y: popoverCoords.origin === 'bottom left' ? 4 : -4,
-                }}
-                transition={{ duration: 0.16, ease: [0.23, 1, 0.32, 1] }}
+                initial={
+                  prefersReducedMotion
+                    ? { opacity: 0 }
+                    : {
+                        opacity: 0,
+                        scale: 0.96,
+                        y: popoverCoords.origin === 'bottom left' ? 6 : -6,
+                      }
+                }
+                animate={
+                  prefersReducedMotion
+                    ? { opacity: 1 }
+                    : { opacity: 1, scale: 1, y: 0 }
+                }
+                exit={
+                  prefersReducedMotion
+                    ? { opacity: 0, transition: { duration: 0.08 } }
+                    : {
+                        opacity: 0,
+                        scale: 0.96,
+                        y: popoverCoords.origin === 'bottom left' ? 4 : -4,
+                        transition: POPOVER_EXIT_TRANSITION,
+                      }
+                }
+                transition={
+                  prefersReducedMotion ? { duration: 0.08 } : SPRING_POPOVER
+                }
+                onPointerDown={stopPointerPropagation}
                 onClick={(e) => e.stopPropagation()}
                 onDoubleClick={(e) => e.stopPropagation()}
                 style={{
@@ -314,16 +492,24 @@ export const ArtistLinks: React.FC<ArtistLinksProps> = ({
                       : undefined,
                   width: `${POPOVER_WIDTH}px`,
                   transformOrigin: popoverCoords.origin,
-                  backgroundColor: 'rgba(18, 22, 36, 0.94)',
+                  background: 'var(--glass-popover-bg)',
+                  border: '1px solid var(--glass-border-strong)',
+                  backdropFilter: 'blur(36px) saturate(190%)',
+                  WebkitBackdropFilter: 'blur(36px) saturate(190%)',
+                  boxShadow: 'var(--glass-highlight), var(--glass-shadow-float)',
+                  color: 'var(--text-primary)',
                 }}
-                className="z-[9990] rounded-2xl border border-white/[0.16] backdrop-blur-3xl shadow-[0_20px_52px_rgba(0,0,0,0.58)] text-white overflow-hidden"
+                className="z-[9990] rounded-2xl overflow-hidden"
               >
-                <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-white/[0.1]">
-                  <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-white/90">
-                    <Users className="w-3.5 h-3.5 text-white/65" />
+                <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-[var(--glass-border)]">
+                  <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                    <Users
+                      className="w-3.5 h-3.5 text-[var(--text-secondary)]"
+                      strokeWidth={1.75}
+                    />
                     <span>全部歌手</span>
                   </span>
-                  <span className="px-2 py-0.5 rounded-full bg-white/[0.1] text-[11px] font-medium text-white/70 tabular-nums">
+                  <span className="px-2 py-0.5 rounded-full bg-[var(--glass-bg)] border border-[var(--glass-border)] text-[11px] font-medium text-[var(--text-secondary)] tabular-nums">
                     {items.length} 位
                   </span>
                 </div>
@@ -333,20 +519,24 @@ export const ArtistLinks: React.FC<ArtistLinksProps> = ({
                     <button
                       key={`popover-${artist.mid || artist.name}-${idx}`}
                       type="button"
+                      onPointerDown={stopPointerPropagation}
                       onClick={(e) => handleSelectArtist(artist, e)}
                       onDoubleClick={(e) => e.stopPropagation()}
                       title={`前往歌手主页：${artist.name}`}
-                      className="group/item btn-press w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left text-[13px] text-white/88 hover:text-white hover:bg-white/[0.11] transition-colors"
+                      className="group/item btn-press w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-left text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--glass-bg-hover)] active:bg-[var(--glass-bg-active)]"
                     >
                       <span className="inline-flex items-center gap-2 min-w-0 flex-1">
-                        <span className="w-5 h-5 rounded-full bg-white/[0.1] text-[10.5px] font-semibold text-white/65 group-hover/item:bg-white/[0.18] group-hover/item:text-white inline-flex items-center justify-center shrink-0 tabular-nums transition-colors">
+                        <span className="w-5 h-5 rounded-full bg-[var(--glass-bg)] border border-[var(--glass-border)] text-[10.5px] font-semibold text-[var(--text-secondary)] group-hover/item:bg-[var(--glass-bg-active)] group-hover/item:text-[var(--text-primary)] inline-flex items-center justify-center shrink-0 tabular-nums transition-colors duration-150">
                           {idx + 1}
                         </span>
                         <span className="truncate font-medium">
                           {artist.name}
                         </span>
                       </span>
-                      <ChevronRight className="w-3.5 h-3.5 text-white/35 group-hover/item:text-white/85 group-hover/item:translate-x-0.5 shrink-0 transition-all" />
+                      <ChevronRight
+                        strokeWidth={1.8}
+                        className="w-3.5 h-3.5 text-[var(--text-tertiary)] group-hover/item:text-[var(--text-primary)] group-hover/item:translate-x-0.5 shrink-0 transition-[color,opacity,transform] duration-150 ease-lyric"
+                      />
                     </button>
                   ))}
                 </div>

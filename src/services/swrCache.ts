@@ -27,6 +27,7 @@ export const SWR_TTL = {
 } as const;
 
 const MAX_CACHE_ENTRIES = 200;
+const FALLBACK_SAFE_TTL_MS = 60 * 1000; // 1 minute defensive fallback when NaN/Infinity TTL is passed
 
 interface CacheEntry<T> {
   data: T;
@@ -55,12 +56,17 @@ export interface PeekCacheOptions {
   allowStale?: boolean;
 }
 
-export interface SwrFetchOptions {
+export interface SwrFetchOptions<T = unknown> {
   ttlMs: number;
   /**
    * Bypass fresh cache hit and trigger a network revalidation (still deduplicated in-flight).
    */
   force?: boolean;
+  /**
+   * Optional guard predicate to reject caching degraded/empty fallback payloads
+   * so existing valid or `keepStale` snapshots are preserved under weak network conditions.
+   */
+  shouldCache?: (data: T) => boolean;
 }
 
 export interface InvalidateCacheOptions {
@@ -92,7 +98,23 @@ function touchEntry(key: string, entry: CacheEntry<unknown>): void {
   cacheStore.set(key, entry);
 }
 
+function isEntryStale(entry: CacheEntry<unknown>, now = Date.now()): boolean {
+  return entry.stale || !Number.isFinite(entry.expiresAt) || now >= entry.expiresAt;
+}
+
 function evictOverflow(): void {
+  if (cacheStore.size <= MAX_CACHE_ENTRIES) return;
+  const now = Date.now();
+
+  // Tier 1: Evict stale / expired entries first so stale 0ms-paint entries never push out fresh data
+  for (const [key, entry] of cacheStore.entries()) {
+    if (cacheStore.size <= MAX_CACHE_ENTRIES) return;
+    if (isEntryStale(entry, now)) {
+      cacheStore.delete(key);
+    }
+  }
+
+  // Tier 2: Evict oldest remaining fresh entries in LRU order
   while (cacheStore.size > MAX_CACHE_ENTRIES) {
     const oldestKey = cacheStore.keys().next().value;
     if (oldestKey === undefined) break;
@@ -103,6 +125,7 @@ function evictOverflow(): void {
 /**
  * Synchronously read cached data in O(1).
  * By default returns stale entries as well so pages can mount instantaneously without skeleton flashes.
+ * Only promotes non-stale entries in LRU order so stale reads do not evict fresh entries.
  */
 export function peekCache<T>(
   key: string,
@@ -112,12 +135,14 @@ export function peekCache<T>(
   if (!entry) return undefined;
 
   const allowStale = options?.allowStale ?? true;
-  const isStale = entry.stale || Date.now() >= entry.expiresAt;
+  const isStale = isEntryStale(entry);
   if (!allowStale && isStale) {
     return undefined;
   }
 
-  touchEntry(key, entry);
+  if (!isStale) {
+    touchEntry(key, entry);
+  }
   return entry.data;
 }
 
@@ -128,8 +153,10 @@ export function peekCacheEntry<T>(key: string): CacheSnapshot<T> | undefined {
   const entry = cacheStore.get(key) as CacheEntry<T> | undefined;
   if (!entry) return undefined;
 
-  const isStale = entry.stale || Date.now() >= entry.expiresAt;
-  touchEntry(key, entry);
+  const isStale = isEntryStale(entry);
+  if (!isStale) {
+    touchEntry(key, entry);
+  }
   return {
     data: entry.data,
     updatedAt: entry.updatedAt,
@@ -139,16 +166,20 @@ export function peekCacheEntry<T>(key: string): CacheSnapshot<T> | undefined {
 }
 
 /**
- * Write or update a fresh entry in memory cache with LRU eviction.
+ * Write or update a fresh entry in memory cache with two-tier LRU eviction.
+ * Guards against `undefined` payloads and `NaN` / non-positive TTLs.
  */
 export function setCache<T>(key: string, data: T, ttlMs: number): void {
+  if (data === undefined) return;
   const now = Date.now();
-  const safeTtl = Math.max(0, ttlMs);
+  const normalizedTtl = Number.isFinite(ttlMs) ? ttlMs : FALLBACK_SAFE_TTL_MS;
+  const isImmediatelyStale = normalizedTtl <= 0;
+  const safeTtl = isImmediatelyStale ? 0 : normalizedTtl;
   touchEntry(key, {
     data,
     updatedAt: now,
     expiresAt: now + safeTtl,
-    stale: false,
+    stale: isImmediatelyStale,
   });
   evictOverflow();
 }
@@ -157,18 +188,17 @@ export function setCache<T>(key: string, data: T, ttlMs: number): void {
  * Fetch data through the SWR memory cache with TTL checks and in-flight request deduplication.
  * - Fresh hit (within TTL & not marked stale & not forced): resolves immediately with cached data.
  * - Stale hit / miss / forced: deduplicates concurrent requests per key and refreshes cache on success.
- * - Protected against stale writes if `invalidateCache` is called while a request is in-flight.
+ * - Protected against stale writes if `invalidateCache` is called while a request is in-flight,
+ *   and skips overwriting existing `keepStale` snapshots when `shouldCache(result)` returns false.
  */
 export function swrFetch<T>(
   key: string,
   fetcher: () => Promise<T>,
-  options: SwrFetchOptions
+  options: SwrFetchOptions<T>
 ): Promise<T> {
   const now = Date.now();
   const existing = cacheStore.get(key) as CacheEntry<T> | undefined;
-  const isFresh = Boolean(
-    existing && !existing.stale && now < existing.expiresAt
-  );
+  const isFresh = Boolean(existing && !isEntryStale(existing, now));
 
   if (!options.force && isFresh && existing) {
     touchEntry(key, existing);
@@ -201,8 +231,13 @@ export function swrFetch<T>(
       if (inFlightStore.get(key) === record) {
         inFlightStore.delete(key);
       }
-      if (!record.invalidated) {
-        setCache(key, result, options.ttlMs);
+      if (!record.invalidated && result !== undefined) {
+        const allowWrite = options.shouldCache
+          ? Boolean(options.shouldCache(result))
+          : true;
+        if (allowWrite) {
+          setCache(key, result, options.ttlMs);
+        }
       }
       return result;
     })

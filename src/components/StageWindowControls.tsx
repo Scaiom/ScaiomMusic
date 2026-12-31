@@ -1,10 +1,168 @@
 import React, { useEffect, useState } from 'react';
-import { Copy, Minus, Square, X } from 'lucide-react';
 import { isTauriRuntime } from '../services/api';
 import {
   persistPlaybackSessionNow,
   usePlayerStore,
 } from '../store/playerStore';
+
+interface WindowFocusEventDetail {
+  focused?: boolean;
+  hidden?: boolean;
+}
+
+/**
+ * Subscribe to native Tauri `scaiom:window-focus` events (with browser focus/blur fallback)
+ * so borderless chrome controls can subtly attenuate (`opacity: 0.68`) when the window loses focus.
+ */
+export function useWindowFocus(): boolean {
+  const [focused, setFocused] = useState<boolean>(() => {
+    if (
+      typeof document === 'undefined' ||
+      typeof document.hasFocus !== 'function'
+    ) {
+      return true;
+    }
+    return document.hasFocus() && !document.hidden;
+  });
+
+  useEffect(() => {
+    const onCustomFocus = (event: Event) => {
+      const detail = (event as CustomEvent<WindowFocusEventDetail>).detail;
+      if (detail && typeof detail.focused === 'boolean') {
+        setFocused(detail.focused && !detail.hidden);
+      }
+    };
+    const onWindowFocus = () => setFocused(true);
+    const onWindowBlur = () => setFocused(false);
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        setFocused(false);
+      } else if (typeof document.hasFocus === 'function') {
+        setFocused(document.hasFocus());
+      }
+    };
+
+    window.addEventListener('scaiom:window-focus', onCustomFocus);
+    window.addEventListener('focus', onWindowFocus);
+    window.addEventListener('blur', onWindowBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('scaiom:window-focus', onCustomFocus);
+      window.removeEventListener('focus', onWindowFocus);
+      window.removeEventListener('blur', onWindowBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
+
+  return focused;
+}
+
+export interface Win11CaptionIconProps {
+  className?: string;
+}
+
+/** Pixel-crisp 12×12 Win11 Minimize glyph (integer grid aligned at 100%/125%/150% DPI) */
+export function Win11MinimizeIcon({ className = '' }: Win11CaptionIconProps) {
+  return (
+    <svg
+      viewBox="0 0 12 12"
+      width={12}
+      height={12}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.25}
+      aria-hidden="true"
+      className={`h-3 w-3 shrink-0 ${className}`}
+    >
+      <line
+        x1="1.5"
+        y1="6"
+        x2="10.5"
+        y2="6"
+        strokeLinecap="round"
+        vectorEffect="non-scaling-stroke"
+      />
+    </svg>
+  );
+}
+
+/** Pixel-crisp 12×12 Win11 Maximize glyph (8×8 rounded frame, rx=1.5) */
+export function Win11MaximizeIcon({ className = '' }: Win11CaptionIconProps) {
+  return (
+    <svg
+      viewBox="0 0 12 12"
+      width={12}
+      height={12}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.25}
+      aria-hidden="true"
+      className={`h-3 w-3 shrink-0 ${className}`}
+    >
+      <rect
+        x="2"
+        y="2"
+        width="8"
+        height="8"
+        rx="1.5"
+        vectorEffect="non-scaling-stroke"
+      />
+    </svg>
+  );
+}
+
+/** Pixel-crisp 12×12 Win11 Restore stacked double-window glyph */
+export function Win11RestoreIcon({ className = '' }: Win11CaptionIconProps) {
+  return (
+    <svg
+      viewBox="0 0 12 12"
+      width={12}
+      height={12}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.25}
+      aria-hidden="true"
+      className={`h-3 w-3 shrink-0 ${className}`}
+    >
+      <rect
+        x="1.75"
+        y="3.75"
+        width="6.5"
+        height="6.5"
+        rx="1.25"
+        vectorEffect="non-scaling-stroke"
+      />
+      <path
+        d="M3.75 3.75V2.75C3.75 2.06 4.31 1.5 5 1.5H9.25C9.94 1.5 10.5 2.06 10.5 2.75V7C10.5 7.69 9.94 8.25 9.25 8.25H8.25"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        vectorEffect="non-scaling-stroke"
+      />
+    </svg>
+  );
+}
+
+/** Pixel-crisp 12×12 Win11 Close glyph (centered 7×7 cross) */
+export function Win11CloseIcon({ className = '' }: Win11CaptionIconProps) {
+  return (
+    <svg
+      viewBox="0 0 12 12"
+      width={12}
+      height={12}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.25}
+      aria-hidden="true"
+      className={`h-3 w-3 shrink-0 ${className}`}
+    >
+      <path
+        d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5"
+        strokeLinecap="round"
+        vectorEffect="non-scaling-stroke"
+      />
+    </svg>
+  );
+}
 
 const FALLBACK_MAXIMIZE_SYNC_EVENT = 'scaiom:stage-window-maximize-sync';
 let fallbackBrowserMaximized = false;
@@ -18,8 +176,17 @@ export async function toggleStageWindowMaximize(): Promise<boolean | null> {
     try {
       const { getCurrentWindow } = await import('@tauri-apps/api/window');
       const win = getCurrentWindow();
+      const isFull = await win.isFullscreen();
+      if (isFull) {
+        await win.setFullscreen(false);
+        return await win.isMaximized();
+      }
       await win.toggleMaximize();
-      return await win.isMaximized();
+      const [nextMax, nextFull] = await Promise.all([
+        win.isMaximized(),
+        win.isFullscreen(),
+      ]);
+      return nextMax || nextFull;
     } catch {
       return null;
     }
@@ -120,11 +287,10 @@ export function handleStageHeaderDoubleClick(
 ): void {
   e.stopPropagation();
   const target = e.target instanceof Element ? e.target : null;
-  if (
-    target?.closest(
-      'button, a, input, select, textarea, form, [role="button"], [role="dialog"], [role="menu"], [data-tauri-drag-region="false"]'
-    )
-  ) {
+  const blocker = target?.closest(
+    'button, a, input, select, textarea, form, [role="button"], [role="dialog"], [role="menu"], [role="listbox"], [data-tauri-drag-region="false"]'
+  );
+  if (blocker && e.currentTarget.contains(blocker)) {
     return;
   }
   if (isTauriRuntime() && target && isTauriNativeDragTarget(target)) {
@@ -158,26 +324,74 @@ export function StageWindowControls({
 }: StageWindowControlsProps) {
   const closeToTray = usePlayerStore((s) => s.closeToTray);
   const [isMaximized, setIsMaximized] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const windowFocused = useWindowFocus();
 
   useEffect(() => {
     if (isTauriRuntime()) {
-      let unlisten: (() => void) | undefined;
+      let unlistenResize: (() => void) | undefined;
+      let unlistenScale: (() => void) | undefined;
+      let rafId = 0;
+      let scaleTimer: number | null = null;
       let active = true;
 
       (async () => {
         try {
           const { getCurrentWindow } = await import('@tauri-apps/api/window');
+          if (!active) return;
           const win = getCurrentWindow();
-          const max = await win.isMaximized();
-          if (active) setIsMaximized(max);
-          unlisten = await win.onResized(async () => {
+
+          const syncWindowState = async () => {
             try {
-              const nextMax = await win.isMaximized();
-              if (active) setIsMaximized(nextMax);
+              const [max, full] = await Promise.all([
+                win.isMaximized(),
+                win.isFullscreen(),
+              ]);
+              if (!active) return;
+              setIsFullscreen(full);
+              setIsMaximized(max || full);
             } catch {
-              // silent fallback on resize read error
+              // silent fallback on window state read error
             }
+          };
+
+          const scheduleSync = () => {
+            if (!active || rafId !== 0) return;
+            rafId = window.requestAnimationFrame(() => {
+              rafId = 0;
+              void syncWindowState();
+            });
+          };
+
+          await syncWindowState();
+          if (!active) return;
+
+          const offResize = await win.onResized(() => {
+            scheduleSync();
           });
+          if (!active) {
+            offResize();
+            return;
+          }
+          unlistenResize = offResize;
+
+          if (typeof win.onScaleChanged === 'function') {
+            const offScale = await win.onScaleChanged(() => {
+              scheduleSync();
+              if (scaleTimer !== null) {
+                window.clearTimeout(scaleTimer);
+              }
+              scaleTimer = window.setTimeout(() => {
+                scaleTimer = null;
+                scheduleSync();
+              }, 120);
+            });
+            if (!active) {
+              offScale();
+              return;
+            }
+            unlistenScale = offScale;
+          }
         } catch {
           // silent fallback outside Tauri
         }
@@ -185,13 +399,23 @@ export function StageWindowControls({
 
       return () => {
         active = false;
-        unlisten?.();
+        if (rafId !== 0) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        if (scaleTimer !== null) {
+          window.clearTimeout(scaleTimer);
+          scaleTimer = null;
+        }
+        unlistenResize?.();
+        unlistenScale?.();
       };
     }
 
     const onFullscreenChange = () => {
       const next = Boolean(document.fullscreenElement);
       fallbackBrowserMaximized = next;
+      setIsFullscreen(next);
       setIsMaximized(next);
     };
     const onFallbackSync = (event: Event) => {
@@ -221,6 +445,7 @@ export function StageWindowControls({
   const handleToggleMaximize = async () => {
     const next = await toggleStageWindowMaximize();
     if (typeof next === 'boolean') {
+      setIsFullscreen(false);
       setIsMaximized(next);
     }
   };
@@ -243,6 +468,7 @@ export function StageWindowControls({
   return (
     <div
       data-tauri-drag-region="false"
+      data-window-focused={windowFocused ? 'true' : 'false'}
       className={`inline-flex items-center shrink-0 ${
         inheritOpacity
           ? ''
@@ -252,41 +478,44 @@ export function StageWindowControls({
       {showDivider && (
         <span
           aria-hidden="true"
-          className="mx-2 h-3.5 w-[1px] shrink-0 bg-white/15"
+          className="mx-2 h-3.5 w-px shrink-0 bg-white/15"
         />
       )}
 
-      <div className="inline-flex items-center gap-1">
+      <div
+        className="inline-flex items-center gap-1"
+        style={{
+          opacity: windowFocused ? 1 : 0.68,
+          transition: 'opacity 220ms var(--ease-out)',
+        }}
+      >
         <button
           type="button"
           onClick={() => void handleMinimize()}
           aria-label="最小化窗口"
           title="最小化"
-          className="btn-press inline-flex h-8 w-8 items-center justify-center rounded-full text-white/80 hover:bg-white/[0.16] hover:text-white transition-colors"
+          className="btn-press btn-press-icon inline-flex h-8 w-8 items-center justify-center rounded-full text-white/80 hover:bg-white/[0.16] hover:text-white"
         >
-          <Minus
-            className="h-[15px] w-[15px] drop-shadow-[0_1px_2px_rgba(0,0,0,0.35)]"
-            strokeWidth={1.85}
-          />
+          <Win11MinimizeIcon className="drop-shadow-[0_1px_2px_rgba(0,0,0,0.35)]" />
         </button>
 
         <button
           type="button"
           onClick={() => void handleToggleMaximize()}
-          aria-label={isMaximized ? '还原窗口' : '最大化窗口'}
-          title={isMaximized ? '还原' : '最大化'}
-          className="btn-press inline-flex h-8 w-8 items-center justify-center rounded-full text-white/80 hover:bg-white/[0.16] hover:text-white transition-colors"
+          aria-label={
+            isFullscreen
+              ? '退出全屏'
+              : isMaximized
+                ? '还原窗口'
+                : '最大化窗口'
+          }
+          title={isFullscreen ? '退出全屏' : isMaximized ? '还原' : '最大化'}
+          className="btn-press btn-press-icon inline-flex h-8 w-8 items-center justify-center rounded-full text-white/80 hover:bg-white/[0.16] hover:text-white"
         >
           {isMaximized ? (
-            <Copy
-              className="h-[12.5px] w-[12.5px] -scale-x-100 drop-shadow-[0_1px_2px_rgba(0,0,0,0.35)]"
-              strokeWidth={1.9}
-            />
+            <Win11RestoreIcon className="drop-shadow-[0_1px_2px_rgba(0,0,0,0.35)]" />
           ) : (
-            <Square
-              className="h-[12.5px] w-[12.5px] drop-shadow-[0_1px_2px_rgba(0,0,0,0.35)]"
-              strokeWidth={1.9}
-            />
+            <Win11MaximizeIcon className="drop-shadow-[0_1px_2px_rgba(0,0,0,0.35)]" />
           )}
         </button>
 
@@ -294,17 +523,10 @@ export function StageWindowControls({
           type="button"
           onClick={() => void handleClose()}
           aria-label={closeToTray ? '关闭窗口到系统托盘' : '退出软件'}
-          title={
-            closeToTray
-              ? '关闭窗口（最小化到系统托盘，后台继续播放）'
-              : '退出 ScaiomMusic'
-          }
-          className="btn-press inline-flex h-8 w-8 items-center justify-center rounded-full text-white/80 hover:bg-[rgba(244,63,94,0.26)] hover:text-[#fb7185] transition-colors"
+          title={closeToTray ? '最小化到托盘' : '退出'}
+          className="btn-press btn-press-icon inline-flex h-8 w-8 items-center justify-center rounded-full text-white/80 hover:bg-rose-500/30 hover:text-rose-100"
         >
-          <X
-            className="h-[15px] w-[15px] drop-shadow-[0_1px_2px_rgba(0,0,0,0.35)]"
-            strokeWidth={1.9}
-          />
+          <Win11CloseIcon className="drop-shadow-[0_1px_2px_rgba(0,0,0,0.35)]" />
         </button>
       </div>
     </div>

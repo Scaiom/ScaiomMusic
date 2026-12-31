@@ -1,15 +1,18 @@
 /**
  * WebGL2 / WebGL1 port of WXRIW/Lyricify-Backgrounds AppleMusicInspired.Ios (Apache-2.0)
  *
- * Pipeline stages (1:1 faithful to AppleMusicIosBackground.hlsl & AppleMusicIosRenderer.cs):
- *  1. RotationPass  : Aspect-fill artwork base + 3 counter-clockwise rotating/orbiting layers
- *                     (periods 120s / 70s / 90s, layer 2 inherits layer 0 parent rotation)
- *                     with 0.5s smooth crossfade & optional FFT bass scale pulse.
- *  2. BlurH / BlurV : Separable 77-paired-tap normalized sigma-42.5 Gaussian blur with
- *                     zero-border edge coverage normalization (eliminates dark border bleeding).
- *  3. CompositePass : Fullscreen treated fallback + Catmull-Clark subdivided Pinch warp mesh,
- *                     saturation shaping (1.4 -> clamp[-0.753, 1.251] -> 0.70), scrim, and
- *                     interleaved gradient noise anti-banding dithering.
+ * Upgraded pipeline stages (B1 + M6):
+ *  1. RotationPass     : Aspect-fill artwork base + 3 counter-clockwise rotating/orbiting layers
+ *                        (periods 120s / 70s / 90s, layer 2 inherits layer 0 parent rotation)
+ *                        with smoothstep + perceptual OKLab/OKLCh chroma-preserving crossfade,
+ *                        rapid-skip GPU blend baking (zero flash), monotonic time-integrated
+ *                        acoustic flow speed, and subtle optional FFT bass breath pulse.
+ *  2. Dual-Kawase Blur : 3-level downsample (5-tap) + 3-level upsample (8-tap) pyramid replacing
+ *                        the legacy 155-tap single-pass separable Gaussian blur (~96% lower fragment
+ *                        texture bandwidth and lower FBO VRAM footprint), with lazy ordinaryBlurFbo
+ *                        allocation and delayed release after lyrics-mode transitions.
+ *  3. CompositePass    : Fullscreen treated fallback + Catmull-Clark subdivided Pinch warp mesh,
+ *                        saturation shaping, scrim, and interleaved gradient noise dithering.
  */
 
 import {
@@ -18,8 +21,9 @@ import {
   type PinchMeshGeometry,
 } from './appleMusicIosMesh';
 
-const ARTWORK_TRANSITION_SECONDS = 0.55;
+const ARTWORK_TRANSITION_SECONDS = 0.78;
 const LYRICS_MODE_TRANSITION_SECONDS = 0.25;
+const ORDINARY_FBO_IDLE_RELEASE_SECONDS = 2.0;
 const BLUR_SURFACE_DOWNSAMPLE = 4;
 const GAUSSIAN_KERNEL_SIGMA = 42.5;
 const LYRICS_BLUR_SIGMA = 42.5;
@@ -27,57 +31,83 @@ const ORDINARY_BLUR_SIGMA = 80.0;
 const PORTRAIT_TEXTURE_SCALE = 1.0;
 const LANDSCAPE_TEXTURE_SCALE = 0.8;
 
-// Exact sigma-42.5 paired bilinear kernel from AppleMusicIosBackground.hlsl
-const BLUR_CENTER_WEIGHT = 0.009389731878;
-const BLUR_OFFSETS = new Float32Array([
-  1.499792388, 3.499515571, 5.499238755, 7.498961939,
-  9.498685124, 11.49840831, 13.498131497, 15.497854684,
-  17.497577874, 19.497301064, 21.497024257, 23.496747451,
-  25.496470647, 27.496193845, 29.495917046, 31.495640249,
-  33.495363455, 35.495086663, 37.494809875, 39.49453309,
-  41.494256308, 43.49397953, 45.493702755, 47.493425984,
-  49.493149218, 51.492872455, 53.492595697, 55.492318943,
-  57.492042195, 59.49176545, 61.491488712, 63.491211978,
-  65.490935249, 67.490658527, 69.490381809, 71.490105098,
-  73.489828393, 75.489551694, 77.489275002, 79.488998316,
-  81.488721637, 83.488444964, 85.488168299, 87.487891641,
-  89.487614991, 91.487338348, 93.487061713, 95.486785085,
-  97.486508466, 99.486231855, 101.485955253, 103.485678659,
-  105.485402074, 107.485125498, 109.484848931, 111.484572373,
-  113.484295824, 115.484019286, 117.483742757, 119.483466238,
-  121.483189729, 123.482913231, 125.482636742, 127.482360265,
-  129.482083798, 131.481807343, 133.481530898, 135.481254465,
-  137.480978043, 139.480701633, 141.480425235, 143.480148848,
-  145.479872474, 147.479596112, 149.479319763, 151.479043426,
-  153.0,
-]);
-
-const BLUR_WEIGHTS = new Float32Array([
-  0.0187664737, 0.01871460399, 0.01862159953, 0.01848807512,
-  0.01831490985, 0.01810323743, 0.01785443382, 0.01757010239,
-  0.01725205665, 0.01690230103, 0.01652300989, 0.01611650499,
-  0.01568523193, 0.01523173574, 0.01475863601, 0.01426860189,
-  0.01376432738, 0.01324850701, 0.01272381248, 0.01219287029,
-  0.0116582408, 0.01112239879, 0.01058771585, 0.01005644461,
-  0.00953070502, 0.00901247274, 0.00850356966, 0.0080056566,
-  0.00752022811, 0.0070486094, 0.00659195523, 0.00615125069,
-  0.0057273138, 0.00532079962, 0.00493220595, 0.0045618802,
-  0.0042100274, 0.00387671917, 0.00356190339, 0.00326541439,
-  0.00298698364, 0.0027262505, 0.00248277319, 0.00225603955,
-  0.00204547767, 0.00185046618, 0.00167034405, 0.00150441998,
-  0.0013519811, 0.00121230117, 0.00108464796, 0.00096829001,
-  0.00086250273, 0.00076657363, 0.00067980702, 0.00060152792,
-  0.00053108534, 0.00046785492, 0.00041124106, 0.00036067838,
-  0.0003156328, 0.00027560209, 0.00024011609, 0.0002087365,
-  0.00018105641, 0.00015669956, 0.00013531939, 0.00011659788,
-  0.0001002443, 0.00008599378, 0.00007360593, 0.00006286326,
-  0.00005356972, 0.00004554915, 0.00003864377, 0.00003271276,
-  0.00001440207,
-]);
-
 // ---------------------------------------------------------------------------
 // GLSL ES 1.00 Shaders (100% compatible with both WebGL2 and WebGL1)
 // ---------------------------------------------------------------------------
+
+const PERCEPTUAL_MIX_GLSL = `
+vec3 srgbToLinear(vec3 c) {
+  return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+vec3 linearToSrgb(vec3 c) {
+  return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+
+vec3 linearToOklab(vec3 c) {
+  float l = 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b;
+  float m = 0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b;
+  float s = 0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b;
+
+  float l_ = pow(max(l, 1e-6), 0.33333333);
+  float m_ = pow(max(m, 1e-6), 0.33333333);
+  float s_ = pow(max(s, 1e-6), 0.33333333);
+
+  return vec3(
+    0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+    1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+    0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+  );
+}
+
+vec3 oklabToLinear(vec3 lab) {
+  float l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+  float m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+  float s_ = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
+
+  float l = l_ * l_ * l_;
+  float m = m_ * m_ * m_;
+  float s = s_ * s_ * s_;
+
+  return vec3(
+    +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+  );
+}
+
+vec3 mixPerceptual(vec3 prevSrgb, vec3 currSrgb, float rawT) {
+  if (rawT <= 0.0005) return prevSrgb;
+  if (rawT >= 0.9995) return currSrgb;
+
+  float ct = clamp(rawT, 0.0, 1.0);
+  float t = ct * ct * ct * (ct * (ct * 6.0 - 15.0) + 10.0);
+  vec3 lab0 = linearToOklab(srgbToLinear(prevSrgb));
+  vec3 lab1 = linearToOklab(srgbToLinear(currSrgb));
+
+  float L = mix(lab0.x, lab1.x, t);
+  vec2 abCart = mix(lab0.yz, lab1.yz, t);
+
+  float c0 = length(lab0.yz);
+  float c1 = length(lab1.yz);
+  float polarWeight = smoothstep(0.02, 0.09, min(c0, c1));
+
+  vec2 ab = abCart;
+  if (polarWeight > 0.001) {
+    float safeY0 = abs(lab0.y) < 1e-6 ? 1e-6 : lab0.y;
+    float safeY1 = abs(lab1.y) < 1e-6 ? 1e-6 : lab1.y;
+    float h0 = atan(lab0.z, safeY0);
+    float h1 = atan(lab1.z, safeY1);
+    float dh = mod(h1 - h0 + 3.14159265, 6.28318530) - 3.14159265;
+    float h = h0 + dh * t;
+    float c = mix(c0, c1, t);
+    vec2 abPolar = vec2(cos(h), sin(h)) * c;
+    ab = mix(abCart, abPolar, polarWeight);
+  }
+
+  return linearToSrgb(oklabToLinear(vec3(L, ab)));
+}
+`;
 
 const ARTWORK_FILL_VS = `
 attribute vec2 a_pos;
@@ -122,18 +152,20 @@ void main() {
     translation = vec2(0.7, 0.7);
   }
 
+  // u_rotationScale is held strictly constant at 1.0 so accumulated u_time never
+  // snaps backward/forward when audio energy fluctuates (strictly monotonic, C1-continuous
+  // even after 10+ hours of playback). Acoustic speed boost is incrementally integrated into u_time.
   float angle = u_time * u_rotationScale * TWO_PI / period;
   vec2 pos = rotateCCW(a_pos, angle);
   pos *= modelScale;
   pos += translation;
-  pos *= u_viewScale;
 
   if (u_instanceId >= 1.5) {
     float parentAngle = u_time * u_rotationScale * TWO_PI / 120.0;
     pos = rotateCCW(pos, parentAngle);
   }
 
-  pos *= u_imageScale;
+  pos *= u_viewScale * u_imageScale;
   gl_Position = vec4(pos, 0.0, 1.0);
   v_uv = a_uv;
 }
@@ -146,10 +178,12 @@ uniform sampler2D u_source1;
 uniform float u_transitionMix;
 varying vec2 v_uv;
 
+${PERCEPTUAL_MIX_GLSL}
+
 void main() {
   vec3 currentCol = texture2D(u_source0, v_uv).rgb;
   vec3 prevCol = texture2D(u_source1, v_uv).rgb;
-  vec3 col = mix(prevCol, currentCol, u_transitionMix);
+  vec3 col = mixPerceptual(prevCol, currentCol, u_transitionMix);
   gl_FragColor = vec4(col, 1.0);
 }
 `;
@@ -164,34 +198,44 @@ void main() {
 }
 `;
 
-const BLUR_FS = `
+// 5-tap Dual-Kawase downsample pass
+const KAWASE_DOWN_FS = `
 precision highp float;
 uniform sampler2D u_source0;
-uniform vec2 u_direction;
-uniform float u_normalizeOutput;
-uniform float u_centerWeight;
-uniform float u_offsets[77];
-uniform float u_weights[77];
+uniform vec2 u_halfPixel;
+uniform float u_offset;
 varying vec2 v_uv;
 
-vec4 sampleZeroBorder(vec2 uv) {
-  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-    return vec4(0.0);
-  }
-  return texture2D(u_source0, uv);
+void main() {
+  vec2 o = u_halfPixel * u_offset;
+  vec4 sum = texture2D(u_source0, v_uv) * 4.0;
+  sum += texture2D(u_source0, v_uv - o);
+  sum += texture2D(u_source0, v_uv + o);
+  sum += texture2D(u_source0, v_uv + vec2(o.x, -o.y));
+  sum += texture2D(u_source0, v_uv - vec2(o.x, -o.y));
+  gl_FragColor = vec4(sum.rgb * 0.125, 1.0);
 }
+`;
+
+// 8-tap Dual-Kawase upsample pass
+const KAWASE_UP_FS = `
+precision highp float;
+uniform sampler2D u_source0;
+uniform vec2 u_halfPixel;
+uniform float u_offset;
+varying vec2 v_uv;
 
 void main() {
-  vec4 acc = sampleZeroBorder(v_uv) * u_centerWeight;
-  for (int i = 0; i < 77; i++) {
-    vec2 offset = u_direction * u_offsets[i];
-    acc += (sampleZeroBorder(v_uv + offset) + sampleZeroBorder(v_uv - offset)) * u_weights[i];
-  }
-  if (u_normalizeOutput > 0.5) {
-    acc.rgb /= max(acc.a, 1.0 / 65535.0);
-    acc.a = 1.0;
-  }
-  gl_FragColor = acc;
+  vec2 o = u_halfPixel * u_offset;
+  vec4 sum = texture2D(u_source0, v_uv + vec2(-o.x * 2.0, 0.0));
+  sum += texture2D(u_source0, v_uv + vec2(-o.x, o.y)) * 2.0;
+  sum += texture2D(u_source0, v_uv + vec2(0.0, o.y * 2.0));
+  sum += texture2D(u_source0, v_uv + vec2(o.x, o.y)) * 2.0;
+  sum += texture2D(u_source0, v_uv + vec2(o.x * 2.0, 0.0));
+  sum += texture2D(u_source0, v_uv + vec2(o.x, -o.y)) * 2.0;
+  sum += texture2D(u_source0, v_uv + vec2(0.0, -o.y * 2.0));
+  sum += texture2D(u_source0, v_uv + vec2(-o.x, -o.y)) * 2.0;
+  gl_FragColor = vec4(sum.rgb / 12.0, 1.0);
 }
 `;
 
@@ -207,8 +251,7 @@ varying vec2 v_screenUv;
 void main() {
   const float PI = 3.141592653589793;
   const float MESH_WARP_TIME_SCALE = 5.0;
-  float phase = acos(clamp(sin(u_time * PI / MESH_WARP_TIME_SCALE), -1.0, 1.0)) / PI;
-  float mixValue = phase * phase * (3.0 - 2.0 * phase);
+  float mixValue = 0.5 - 0.5 * cos(u_time * PI / MESH_WARP_TIME_SCALE);
 
   vec2 warpedPos = mix(a_fromPos, a_toPos, mixValue);
   gl_Position = vec4(warpedPos, 0.0, 1.0);
@@ -249,9 +292,18 @@ vec3 applyTreatedMaterial(vec3 color) {
   color = applySaturation(color, 1.45);
   color = clamp(color, vec3(-0.752941), vec3(1.25098));
   color = applySaturation(color, 0.86);
-  vec3 darkResult = mix(color, vec3(0.0), u_blackScrimAlpha);
+
+  vec3 darkLinear = max(color, vec3(0.0)) * (1.0 - u_blackScrimAlpha);
+  float y = dot(darkLinear, vec3(0.2126, 0.7152, 0.0722));
+  float yComp = y > 0.42 ? 0.42 + (0.26 * (y - 0.42)) / (0.26 + (y - 0.42)) : y;
+  darkLinear *= (y > 1e-4 ? yComp / y : 1.0);
+  vec3 deepToe = vec3(0.048, 0.060, 0.090);
+  vec3 darkResult = deepToe + darkLinear * (1.0 - deepToe);
+
   vec3 clamped = clamp(color, 0.0, 1.0);
-  vec3 lightResult = mix(vec3(0.945, 0.955, 0.98), clamped * 0.56 + vec3(0.42), 0.62);
+  vec3 vividLight = clamp(applySaturation(clamped, 1.24), 0.0, 1.0);
+  vec3 lifted = mix(vec3(0.935, 0.948, 0.976), vividLight, 0.46) + vividLight * 0.12;
+  vec3 lightResult = clamp(mix(vec3(0.942, 0.953, 0.980), lifted, 0.74), 0.0, 0.965);
   return mix(darkResult, lightResult, u_lightMode);
 }
 
@@ -261,12 +313,29 @@ vec3 sampleTreated(sampler2D tex, vec2 uv) {
   return applyTreatedMaterial(c);
 }
 
+float ign(vec2 p) {
+  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
 vec4 finishMaterial(vec3 color, vec2 pixelPos) {
-  float dither = fract(
-    52.9829189 * fract(dot(pixelPos, vec2(0.06711056, 0.00583715)))
-  ) - 0.5;
-  color += dither * (u_outputDitherStrength / 255.0);
-  return vec4(clamp(color, 0.07, 0.97), 1.0);
+  vec3 n1 = vec3(
+    ign(pixelPos),
+    ign(pixelPos + vec2(17.0, 9.0)),
+    ign(pixelPos + vec2(31.0, 23.0))
+  );
+  vec3 n2 = vec3(
+    ign(pixelPos + vec2(5.0, 13.0)),
+    ign(pixelPos + vec2(29.0, 3.0)),
+    ign(pixelPos + vec2(11.0, 37.0))
+  );
+  float shadowW = mix(
+    1.15,
+    0.65,
+    smoothstep(0.15, 0.85, dot(color, vec3(0.2126, 0.7152, 0.0722)))
+  );
+  color += (n1 - n2) * ((u_outputDitherStrength * shadowW) / 255.0);
+  vec3 minFloor = mix(vec3(0.045, 0.056, 0.084), vec3(0.0), u_lightMode);
+  return vec4(clamp(color, minFloor, vec3(0.972)), 1.0);
 }
 `;
 
@@ -315,15 +384,24 @@ interface ProgramBundle {
 export interface LyricifyRenderParams {
   /** Animation clock (seconds) driving layer rotation and pinch mesh warp */
   time: number;
-  /** Real wall-clock time (seconds) driving 0.5s artwork & mode crossfades */
+  /** Real wall-clock time (seconds) driving 0.55s artwork & 0.25s mode crossfades */
   wallTime: number;
   isPlaying: boolean;
   isBehindLyrics: boolean;
   lightMode: boolean;
   blurScale: number;
   blackScrimAlpha: number;
+  /**
+   * Static rotation multiplier — must remain constant (1.0) so rotation phase stays strictly
+   * monotonic and C1-continuous; acoustic speed modulation is incrementally integrated into `time`.
+   */
   rotationScale: number;
   bassPulse: number;
+}
+
+export interface SetArtworkOptions {
+  /** Skip crossfade and swap immediately (used for frame-0 cache hit or context restore) */
+  immediate?: boolean;
 }
 
 function compileShader(
@@ -336,7 +414,10 @@ function compileShader(
   gl.shaderSource(shader, source);
   gl.compileShader(shader);
   if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    console.warn('[LyricifyBackground] Shader compile error:', gl.getShaderInfoLog(shader));
+    console.warn(
+      '[LyricifyBackground] Shader compile error:',
+      gl.getShaderInfoLog(shader)
+    );
     gl.deleteShader(shader);
     return null;
   }
@@ -372,7 +453,10 @@ function linkProgram(
   gl.deleteShader(fs);
 
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    console.warn('[LyricifyBackground] Program link error:', gl.getProgramInfoLog(program));
+    console.warn(
+      '[LyricifyBackground] Program link error:',
+      gl.getProgramInfoLog(program)
+    );
     gl.deleteProgram(program);
     return null;
   }
@@ -388,6 +472,12 @@ function linkProgram(
       gl.getUniformLocation(program, `${name}[0]`);
   }
   return { program, uniforms, attribs };
+}
+
+function softViewAxisScale(ratio: number): number {
+  if (!Number.isFinite(ratio) || ratio <= 1.0) return 1.0;
+  if (ratio <= 1.85) return ratio;
+  return 1.85 + Math.log1p(ratio - 1.85) * 0.55;
 }
 
 function evaluateStandardEaseInOut(progress: number): number {
@@ -415,8 +505,10 @@ export class AppleMusicIosWebGLEngine {
   private readonly presetSlot: number;
 
   private artworkFillProg: ProgramBundle;
+  private artworkBlendProg: ProgramBundle;
   private rotationProg: ProgramBundle;
-  private blurProg: ProgramBundle;
+  private kawaseDownProg: ProgramBundle;
+  private kawaseUpProg: ProgramBundle;
   private fullscreenMatProg: ProgramBundle;
   private pinchMatProg: ProgramBundle;
 
@@ -426,11 +518,19 @@ export class AppleMusicIosWebGLEngine {
   private pinchIbo: WebGLBuffer;
   private pinchIndexCount = 0;
   private isVerticalMesh = false;
+  private pinchMeshOrientationLocked = false;
+  private lastMeshAspect = 16 / 9;
 
+  // Dual-Kawase 3-level pyramid render targets
   private rotationFbo: FboTarget | null = null;
-  private horizontalBlurFbo: FboTarget | null = null;
-  private verticalBlurFbo: FboTarget | null = null;
+  private kawase1Fbo: FboTarget | null = null;
+  private kawase2Fbo: FboTarget | null = null;
+  private kawase3Fbo: FboTarget | null = null;
+  private outputBlurFbo: FboTarget | null = null;
+  // Lazily allocated only while lyricsModeMix is in (0, 1) and auto-released after idle
   private ordinaryBlurFbo: FboTarget | null = null;
+  private ordinaryBlurLastUsedWallTime = 0;
+
   private backdropWidth = 0;
   private backdropHeight = 0;
   private outputWidth = 0;
@@ -438,12 +538,15 @@ export class AppleMusicIosWebGLEngine {
 
   private currentArtworkTex: WebGLTexture | null = null;
   private previousArtworkTex: WebGLTexture | null = null;
+  private artworkWidth = 256;
+  private artworkHeight = 256;
   private transitionStartWallTime = 0;
   private isTransitioning = false;
 
-  private lyricsModeTarget = 1;
-  private lyricsModeMix = 1;
-  private lyricsModeFrom = 1;
+  private lyricsModeInitialized = false;
+  private lyricsModeTarget = 0;
+  private lyricsModeMix = 0;
+  private lyricsModeFrom = 0;
   private lyricsModeTransitionStartWallTime = 0;
   private lyricsModeTransitioning = false;
 
@@ -455,8 +558,10 @@ export class AppleMusicIosWebGLEngine {
     presetSlot: number,
     programs: {
       artworkFill: ProgramBundle;
+      artworkBlend: ProgramBundle;
       rotation: ProgramBundle;
-      blur: ProgramBundle;
+      kawaseDown: ProgramBundle;
+      kawaseUp: ProgramBundle;
       fullscreenMat: ProgramBundle;
       pinchMat: ProgramBundle;
     }
@@ -465,8 +570,10 @@ export class AppleMusicIosWebGLEngine {
     this.isWebGL2 = isWebGL2;
     this.presetSlot = presetSlot;
     this.artworkFillProg = programs.artworkFill;
+    this.artworkBlendProg = programs.artworkBlend;
     this.rotationProg = programs.rotation;
-    this.blurProg = programs.blur;
+    this.kawaseDownProg = programs.kawaseDown;
+    this.kawaseUpProg = programs.kawaseUp;
     this.fullscreenMatProg = programs.fullscreenMat;
     this.pinchMatProg = programs.pinchMat;
 
@@ -479,12 +586,6 @@ export class AppleMusicIosWebGLEngine {
     } else {
       this.supportsHalfFloatFbo = false;
     }
-
-    // Upload blur kernel constants once
-    gl.useProgram(this.blurProg.program);
-    gl.uniform1f(this.blurProg.uniforms.u_centerWeight, BLUR_CENTER_WEIGHT);
-    gl.uniform1fv(this.blurProg.uniforms.u_offsets, BLUR_OFFSETS);
-    gl.uniform1fv(this.blurProg.uniforms.u_weights, BLUR_WEIGHTS);
 
     // Static fullscreen quad: [x, y, u, v]
     const quadVerts = new Float32Array([
@@ -535,19 +636,28 @@ export class AppleMusicIosWebGLEngine {
     let isWebGL2 = false;
     let gl: WebGLRenderingContext | null = null;
     try {
-      gl = canvas.getContext('webgl2', contextAttrs) as WebGL2RenderingContext | null;
+      gl = canvas.getContext(
+        'webgl2',
+        contextAttrs
+      ) as WebGL2RenderingContext | null;
       if (gl) {
         isWebGL2 = true;
       } else {
         gl =
-          (canvas.getContext('webgl', contextAttrs) as WebGLRenderingContext | null) ||
-          (canvas.getContext('experimental-webgl', contextAttrs) as WebGLRenderingContext | null);
+          (canvas.getContext(
+            'webgl',
+            contextAttrs
+          ) as WebGLRenderingContext | null) ||
+          (canvas.getContext(
+            'experimental-webgl',
+            contextAttrs
+          ) as WebGLRenderingContext | null);
       }
     } catch {
       gl = null;
     }
 
-    if (!gl) return null;
+    if (!gl || gl.isContextLost()) return null;
 
     const artworkFill = linkProgram(
       gl,
@@ -555,6 +665,13 @@ export class AppleMusicIosWebGLEngine {
       ROTATION_FS,
       ['a_pos', 'a_uv'],
       ['u_viewScale', 'u_source0', 'u_source1', 'u_transitionMix']
+    );
+    const artworkBlend = linkProgram(
+      gl,
+      FULLSCREEN_VS,
+      ROTATION_FS,
+      ['a_pos', 'a_uv'],
+      ['u_source0', 'u_source1', 'u_transitionMix']
     );
     const rotation = linkProgram(
       gl,
@@ -572,19 +689,19 @@ export class AppleMusicIosWebGLEngine {
         'u_transitionMix',
       ]
     );
-    const blur = linkProgram(
+    const kawaseDown = linkProgram(
       gl,
       FULLSCREEN_VS,
-      BLUR_FS,
+      KAWASE_DOWN_FS,
       ['a_pos', 'a_uv'],
-      [
-        'u_source0',
-        'u_direction',
-        'u_normalizeOutput',
-        'u_centerWeight',
-        'u_offsets',
-        'u_weights',
-      ]
+      ['u_source0', 'u_halfPixel', 'u_offset']
+    );
+    const kawaseUp = linkProgram(
+      gl,
+      FULLSCREEN_VS,
+      KAWASE_UP_FS,
+      ['a_pos', 'a_uv'],
+      ['u_source0', 'u_halfPixel', 'u_offset']
     );
     const fullscreenMat = linkProgram(
       gl,
@@ -617,10 +734,20 @@ export class AppleMusicIosWebGLEngine {
       ]
     );
 
-    if (!artworkFill || !rotation || !blur || !fullscreenMat || !pinchMat) {
+    if (
+      !artworkFill ||
+      !artworkBlend ||
+      !rotation ||
+      !kawaseDown ||
+      !kawaseUp ||
+      !fullscreenMat ||
+      !pinchMat
+    ) {
       if (artworkFill) gl.deleteProgram(artworkFill.program);
+      if (artworkBlend) gl.deleteProgram(artworkBlend.program);
       if (rotation) gl.deleteProgram(rotation.program);
-      if (blur) gl.deleteProgram(blur.program);
+      if (kawaseDown) gl.deleteProgram(kawaseDown.program);
+      if (kawaseUp) gl.deleteProgram(kawaseUp.program);
       if (fullscreenMat) gl.deleteProgram(fullscreenMat.program);
       if (pinchMat) gl.deleteProgram(pinchMat.program);
       return null;
@@ -634,8 +761,10 @@ export class AppleMusicIosWebGLEngine {
     try {
       return new AppleMusicIosWebGLEngine(gl, isWebGL2, slot, {
         artworkFill,
+        artworkBlend,
         rotation,
-        blur,
+        kawaseDown,
+        kawaseUp,
         fullscreenMat,
         pinchMat,
       });
@@ -644,10 +773,82 @@ export class AppleMusicIosWebGLEngine {
     }
   }
 
-  private uploadPinchMesh(isVertical: boolean): void {
+  public isContextLost(): boolean {
+    return this.disposed || this.gl.isContextLost();
+  }
+
+  public hasActiveRenderTargets(): boolean {
+    return Boolean(
+      this.rotationFbo &&
+        this.kawase1Fbo &&
+        this.kawase2Fbo &&
+        this.kawase3Fbo &&
+        this.outputBlurFbo
+    );
+  }
+
+  public isAnimatingTransition(wallTimeSec?: number): boolean {
+    if (this.lyricsModeTransitioning) return true;
+    if (!this.isTransitioning || !this.previousArtworkTex) return false;
+    const now = wallTimeSec ?? performance.now() / 1000;
+    return now - this.transitionStartWallTime < ARTWORK_TRANSITION_SECONDS + 0.04;
+  }
+
+  public hasOrdinaryBlurTarget(): boolean {
+    return Boolean(this.ordinaryBlurFbo);
+  }
+
+  public releaseOrdinaryBlurTarget(): void {
+    if (this.disposed || !this.ordinaryBlurFbo) return;
+    this.destroyFbo(this.ordinaryBlurFbo);
+    this.ordinaryBlurFbo = null;
+  }
+
+  public finishTransitionsImmediately(): void {
+    if (this.disposed) return;
+    if (this.previousArtworkTex) {
+      if (!this.gl.isContextLost()) {
+        this.gl.deleteTexture(this.previousArtworkTex);
+      }
+      this.previousArtworkTex = null;
+    }
+    this.isTransitioning = false;
+    this.lyricsModeMix = this.lyricsModeTarget;
+    this.lyricsModeFrom = this.lyricsModeTarget;
+    this.lyricsModeTransitioning = false;
+  }
+
+  /**
+   * Release all offscreen FBO render targets to reclaim GPU VRAM when window is hidden
+   * in tray or fully covered by opaque wallpaper/theater for >3s. Shaders, meshes, and
+   * active artwork texture stay resident so recovery on next `render()` is instant.
+   */
+  public releaseRenderTargets(): void {
+    if (this.disposed) return;
+    this.destroyFbo(this.rotationFbo);
+    this.destroyFbo(this.kawase1Fbo);
+    this.destroyFbo(this.kawase2Fbo);
+    this.destroyFbo(this.kawase3Fbo);
+    this.destroyFbo(this.outputBlurFbo);
+    this.destroyFbo(this.ordinaryBlurFbo);
+
+    this.rotationFbo = null;
+    this.kawase1Fbo = null;
+    this.kawase2Fbo = null;
+    this.kawase3Fbo = null;
+    this.outputBlurFbo = null;
+    this.ordinaryBlurFbo = null;
+    this.backdropWidth = 0;
+    this.backdropHeight = 0;
+  }
+
+  private uploadPinchMesh(isVertical: boolean, aspectRatio = 16 / 9): void {
     const mesh: PinchMeshGeometry = createAppleMusicIosMesh(
       this.presetSlot,
-      isVertical
+      isVertical,
+      undefined,
+      undefined,
+      aspectRatio
     );
     const gl = this.gl;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.pinchVbo);
@@ -656,6 +857,7 @@ export class AppleMusicIosWebGLEngine {
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
     this.pinchIndexCount = mesh.indexCount;
     this.isVerticalMesh = isVertical;
+    this.lastMeshAspect = aspectRatio;
   }
 
   private createFbo(width: number, height: number): FboTarget | null {
@@ -734,25 +936,67 @@ export class AppleMusicIosWebGLEngine {
 
   private destroyFbo(target: FboTarget | null): void {
     if (!target) return;
-    this.gl.deleteFramebuffer(target.fbo);
-    this.gl.deleteTexture(target.texture);
+    if (!this.gl.isContextLost()) {
+      this.gl.deleteFramebuffer(target.fbo);
+      this.gl.deleteTexture(target.texture);
+    }
   }
 
-  private ensureSurfaces(outputWidth: number, outputHeight: number, blurScale: number): boolean {
+  private ensureSurfaces(
+    outputWidth: number,
+    outputHeight: number,
+    blurScale: number
+  ): boolean {
     const safeOutW = Math.max(16, Math.round(outputWidth));
     const safeOutH = Math.max(16, Math.round(outputHeight));
 
     const maxKernelScale =
       (Math.max(LYRICS_BLUR_SIGMA, ORDINARY_BLUR_SIGMA) / GAUSSIAN_KERNEL_SIGMA) *
       Math.max(0.5, blurScale);
-    const downsample = BLUR_SURFACE_DOWNSAMPLE * Math.max(1.0, maxKernelScale);
+    const downsample = BLUR_SURFACE_DOWNSAMPLE * Math.max(1.0, maxKernelScale * 0.85);
 
-    const targetBackdropW = Math.max(128, Math.min(360, Math.floor(safeOutW / downsample)));
-    const targetBackdropH = Math.max(88, Math.min(260, Math.floor(safeOutH / downsample)));
+    const targetBackdropW = Math.max(
+      128,
+      Math.min(320, Math.floor(safeOutW / downsample))
+    );
+    const targetBackdropH = Math.max(
+      88,
+      Math.min(224, Math.floor(safeOutH / downsample))
+    );
 
-    const isVertical = safeOutH > safeOutW;
-    if (isVertical !== this.isVerticalMesh) {
-      this.uploadPinchMesh(isVertical);
+    const aspect = safeOutW / safeOutH;
+    let nextVertical = this.isVerticalMesh;
+    if (!this.pinchMeshOrientationLocked) {
+      nextVertical = aspect < 1.0;
+      this.pinchMeshOrientationLocked = true;
+      if (
+        nextVertical !== this.isVerticalMesh ||
+        aspect > 1.85 ||
+        aspect < 0.54
+      ) {
+        this.uploadPinchMesh(nextVertical, aspect);
+      } else {
+        this.lastMeshAspect = aspect;
+      }
+    } else {
+      // Schmitt hysteresis band [0.92, 1.08] prevents VBO upload thrashing near 1:1 square windows
+      if (this.isVerticalMesh && aspect > 1.08) {
+        nextVertical = false;
+      } else if (!this.isVerticalMesh && aspect < 0.92) {
+        nextVertical = true;
+      }
+
+      const inExtremeBand =
+        aspect > 1.85 ||
+        aspect < 0.54 ||
+        this.lastMeshAspect > 1.85 ||
+        this.lastMeshAspect < 0.54;
+      const extremeDampShifted =
+        inExtremeBand && Math.abs(aspect - this.lastMeshAspect) >= 0.14;
+
+      if (nextVertical !== this.isVerticalMesh || extremeDampShifted) {
+        this.uploadPinchMesh(nextVertical, aspect);
+      }
     }
 
     this.outputWidth = safeOutW;
@@ -760,44 +1004,150 @@ export class AppleMusicIosWebGLEngine {
 
     if (
       this.rotationFbo &&
-      this.horizontalBlurFbo &&
-      this.verticalBlurFbo &&
-      this.ordinaryBlurFbo &&
+      this.kawase1Fbo &&
+      this.kawase2Fbo &&
+      this.kawase3Fbo &&
+      this.outputBlurFbo &&
       Math.abs(this.backdropWidth - targetBackdropW) <= 4 &&
       Math.abs(this.backdropHeight - targetBackdropH) <= 4
     ) {
       return true;
     }
 
-    const nextRot = this.createFbo(targetBackdropW, targetBackdropH);
-    const nextH = this.createFbo(targetBackdropW, targetBackdropH);
-    const nextV = this.createFbo(targetBackdropW, targetBackdropH);
-    const nextOrd = this.createFbo(targetBackdropW, targetBackdropH);
+    const k1W = Math.max(16, Math.round(targetBackdropW * 0.5));
+    const k1H = Math.max(12, Math.round(targetBackdropH * 0.5));
+    const k2W = Math.max(10, Math.round(k1W * 0.5));
+    const k2H = Math.max(8, Math.round(k1H * 0.5));
+    const k3W = Math.max(6, Math.round(k2W * 0.5));
+    const k3H = Math.max(6, Math.round(k2H * 0.5));
 
-    if (!nextRot || !nextH || !nextV || !nextOrd) {
+    const nextRot = this.createFbo(targetBackdropW, targetBackdropH);
+    const nextK1 = this.createFbo(k1W, k1H);
+    const nextK2 = this.createFbo(k2W, k2H);
+    const nextK3 = this.createFbo(k3W, k3H);
+    const nextOut = this.createFbo(targetBackdropW, targetBackdropH);
+
+    if (!nextRot || !nextK1 || !nextK2 || !nextK3 || !nextOut) {
       this.destroyFbo(nextRot);
-      this.destroyFbo(nextH);
-      this.destroyFbo(nextV);
-      this.destroyFbo(nextOrd);
+      this.destroyFbo(nextK1);
+      this.destroyFbo(nextK2);
+      this.destroyFbo(nextK3);
+      this.destroyFbo(nextOut);
       return false;
     }
 
     this.destroyFbo(this.rotationFbo);
-    this.destroyFbo(this.horizontalBlurFbo);
-    this.destroyFbo(this.verticalBlurFbo);
+    this.destroyFbo(this.kawase1Fbo);
+    this.destroyFbo(this.kawase2Fbo);
+    this.destroyFbo(this.kawase3Fbo);
+    this.destroyFbo(this.outputBlurFbo);
+    // Destroy any stale ordinaryBlurFbo; it will re-allocate lazily only during mode transitions
     this.destroyFbo(this.ordinaryBlurFbo);
+    this.ordinaryBlurFbo = null;
 
     this.rotationFbo = nextRot;
-    this.horizontalBlurFbo = nextH;
-    this.verticalBlurFbo = nextV;
-    this.ordinaryBlurFbo = nextOrd;
+    this.kawase1Fbo = nextK1;
+    this.kawase2Fbo = nextK2;
+    this.kawase3Fbo = nextK3;
+    this.outputBlurFbo = nextOut;
     this.backdropWidth = targetBackdropW;
     this.backdropHeight = targetBackdropH;
     return true;
   }
 
-  public setArtwork(source: HTMLCanvasElement): void {
-    if (this.disposed) return;
+  private ensureOrdinaryBlurFbo(): FboTarget | null {
+    if (
+      this.ordinaryBlurFbo &&
+      this.ordinaryBlurFbo.width === this.backdropWidth &&
+      this.ordinaryBlurFbo.height === this.backdropHeight
+    ) {
+      return this.ordinaryBlurFbo;
+    }
+    this.destroyFbo(this.ordinaryBlurFbo);
+    this.ordinaryBlurFbo = this.createFbo(this.backdropWidth, this.backdropHeight);
+    return this.ordinaryBlurFbo;
+  }
+
+  /**
+   * Bake the currently visible mid-transition blend (`mixPerceptual(prev, curr, rawMix)`)
+   * into a standalone RGBA texture so rapid song skips never jump/flash back to an unblended cover.
+   */
+  private bakeCurrentBlendToTexture(rawMix: number): WebGLTexture | null {
+    if (!this.previousArtworkTex || !this.currentArtworkTex) return null;
+    const gl = this.gl;
+    if (gl.isContextLost()) return null;
+
+    const bakeW = Math.max(64, Math.min(300, this.artworkWidth || 256));
+    const bakeH = Math.max(64, Math.min(300, this.artworkHeight || 256));
+
+    const bakedTex = gl.createTexture();
+    const tempFbo = gl.createFramebuffer();
+    if (!bakedTex || !tempFbo) {
+      if (bakedTex) gl.deleteTexture(bakedTex);
+      if (tempFbo) gl.deleteFramebuffer(tempFbo);
+      return null;
+    }
+
+    gl.bindTexture(gl.TEXTURE_2D, bakedTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      bakeW,
+      bakeH,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      null
+    );
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, tempFbo);
+    gl.framebufferTexture2D(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT0,
+      gl.TEXTURE_2D,
+      bakedTex,
+      0
+    );
+
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.deleteFramebuffer(tempFbo);
+      gl.deleteTexture(bakedTex);
+      return null;
+    }
+
+    gl.viewport(0, 0, bakeW, bakeH);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.currentArtworkTex);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.previousArtworkTex);
+
+    gl.useProgram(this.artworkBlendProg.program);
+    gl.uniform1i(this.artworkBlendProg.uniforms.u_source0, 0);
+    gl.uniform1i(this.artworkBlendProg.uniforms.u_source1, 1);
+    gl.uniform1f(this.artworkBlendProg.uniforms.u_transitionMix, rawMix);
+    this.bindQuadAttribs(this.artworkBlendProg);
+    gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+    this.unbindQuadAttribs(this.artworkBlendProg);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(tempFbo);
+
+    return bakedTex;
+  }
+
+  public setArtwork(source: HTMLCanvasElement, options?: SetArtworkOptions): void {
+    if (this.disposed || this.gl.isContextLost()) return;
     const gl = this.gl;
     const tex = gl.createTexture();
     if (!tex) return;
@@ -812,15 +1162,63 @@ export class AppleMusicIosWebGLEngine {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     gl.bindTexture(gl.TEXTURE_2D, null);
 
+    const immediate = Boolean(options?.immediate);
+    const nowWall = performance.now() / 1000;
+
+    if (immediate) {
+      if (this.previousArtworkTex) gl.deleteTexture(this.previousArtworkTex);
+      if (this.currentArtworkTex) gl.deleteTexture(this.currentArtworkTex);
+      this.previousArtworkTex = null;
+      this.currentArtworkTex = tex;
+      this.artworkWidth = source.width || 256;
+      this.artworkHeight = source.height || 256;
+      this.isTransitioning = false;
+      return;
+    }
+
+    // Rapid-skip anti-flash: if already mid-crossfade, bake current mixed frame as new previousArtworkTex
+    if (this.isTransitioning && this.previousArtworkTex && this.currentArtworkTex) {
+      const rawMix = Math.max(
+        0,
+        Math.min(1, (nowWall - this.transitionStartWallTime) / ARTWORK_TRANSITION_SECONDS)
+      );
+
+      if (rawMix > 0.008 && rawMix < 0.992) {
+        const baked = this.bakeCurrentBlendToTexture(rawMix);
+        if (baked) {
+          gl.deleteTexture(this.previousArtworkTex);
+          gl.deleteTexture(this.currentArtworkTex);
+          this.previousArtworkTex = baked;
+          this.currentArtworkTex = tex;
+          this.artworkWidth = source.width || 256;
+          this.artworkHeight = source.height || 256;
+          this.isTransitioning = true;
+          this.transitionStartWallTime = nowWall;
+          return;
+        }
+      } else if (rawMix <= 0.008) {
+        // Still essentially showing previousArtworkTex: keep it and only replace current target
+        gl.deleteTexture(this.currentArtworkTex);
+        this.currentArtworkTex = tex;
+        this.artworkWidth = source.width || 256;
+        this.artworkHeight = source.height || 256;
+        this.isTransitioning = true;
+        this.transitionStartWallTime = nowWall;
+        return;
+      }
+    }
+
     if (this.previousArtworkTex) {
       gl.deleteTexture(this.previousArtworkTex);
     }
     this.previousArtworkTex = this.currentArtworkTex;
     this.currentArtworkTex = tex;
+    this.artworkWidth = source.width || 256;
+    this.artworkHeight = source.height || 256;
 
     if (this.previousArtworkTex) {
       this.isTransitioning = true;
-      this.transitionStartWallTime = performance.now() / 1000;
+      this.transitionStartWallTime = nowWall;
     } else {
       this.isTransitioning = false;
     }
@@ -873,9 +1271,32 @@ export class AppleMusicIosWebGLEngine {
 
   private unbindPinchAttribs(prog: ProgramBundle): void {
     const gl = this.gl;
-    if (prog.attribs.a_fromPos >= 0) gl.disableVertexAttribArray(prog.attribs.a_fromPos);
-    if (prog.attribs.a_toPos >= 0) gl.disableVertexAttribArray(prog.attribs.a_toPos);
+    if (prog.attribs.a_fromPos >= 0)
+      gl.disableVertexAttribArray(prog.attribs.a_fromPos);
+    if (prog.attribs.a_toPos >= 0)
+      gl.disableVertexAttribArray(prog.attribs.a_toPos);
     if (prog.attribs.a_uv >= 0) gl.disableVertexAttribArray(prog.attribs.a_uv);
+  }
+
+  private runKawasePass(
+    prog: ProgramBundle,
+    src: FboTarget,
+    dst: FboTarget,
+    offset: number
+  ): void {
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
+    gl.viewport(0, 0, dst.width, dst.height);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, src.texture);
+    gl.uniform1i(prog.uniforms.u_source0, 0);
+    gl.uniform2f(
+      prog.uniforms.u_halfPixel,
+      0.5 / Math.max(1, src.width),
+      0.5 / Math.max(1, src.height)
+    );
+    gl.uniform1f(prog.uniforms.u_offset, offset);
+    gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
   }
 
   private renderBackdrop(
@@ -886,12 +1307,13 @@ export class AppleMusicIosWebGLEngine {
     viewScaleY: number,
     rotationScale: number,
     imageScale: number,
-    blurScaleX: number,
-    blurScaleY: number
+    kawaseOffset: number
   ): void {
     const gl = this.gl;
     const rotFbo = this.rotationFbo!;
-    const hFbo = this.horizontalBlurFbo!;
+    const k1 = this.kawase1Fbo!;
+    const k2 = this.kawase2Fbo!;
+    const k3 = this.kawase3Fbo!;
     const curTex = this.currentArtworkTex!;
     const prevTex = this.previousArtworkTex ?? curTex;
 
@@ -933,27 +1355,27 @@ export class AppleMusicIosWebGLEngine {
     }
     this.unbindQuadAttribs(this.rotationProg);
 
-    // 2. Horizontal separable 77-tap Gaussian blur
-    gl.bindFramebuffer(gl.FRAMEBUFFER, hFbo.fbo);
-    gl.viewport(0, 0, hFbo.width, hFbo.height);
-    gl.useProgram(this.blurProg.program);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, rotFbo.texture);
-    gl.uniform1i(this.blurProg.uniforms.u_source0, 0);
-    gl.uniform2f(this.blurProg.uniforms.u_direction, blurScaleX / rotFbo.width, 0.0);
-    gl.uniform1f(this.blurProg.uniforms.u_normalizeOutput, 0.0);
-    this.bindQuadAttribs(this.blurProg);
-    gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+    // Unbind secondary texture unit before Kawase pyramid passes
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
 
-    // 3. Vertical separable 77-tap Gaussian blur with coverage normalization
-    gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo.fbo);
-    gl.viewport(0, 0, targetFbo.width, targetFbo.height);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, hFbo.texture);
-    gl.uniform2f(this.blurProg.uniforms.u_direction, 0.0, blurScaleY / hFbo.height);
-    gl.uniform1f(this.blurProg.uniforms.u_normalizeOutput, 1.0);
-    gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
-    this.unbindQuadAttribs(this.blurProg);
+    // 2. 3-Level Dual-Kawase Downsample Pyramid (5 taps/pixel per down pass)
+    const downOffset = Math.max(0.65, Math.min(2.75, kawaseOffset));
+    gl.useProgram(this.kawaseDownProg.program);
+    this.bindQuadAttribs(this.kawaseDownProg);
+    this.runKawasePass(this.kawaseDownProg, rotFbo, k1, downOffset);
+    this.runKawasePass(this.kawaseDownProg, k1, k2, downOffset * 1.05);
+    this.runKawasePass(this.kawaseDownProg, k2, k3, downOffset * 1.1);
+    this.unbindQuadAttribs(this.kawaseDownProg);
+
+    // 3. 3-Level Dual-Kawase Upsample Pyramid (8 taps/pixel per up pass)
+    const upOffset = Math.max(0.65, Math.min(2.6, kawaseOffset * 0.94));
+    gl.useProgram(this.kawaseUpProg.program);
+    this.bindQuadAttribs(this.kawaseUpProg);
+    this.runKawasePass(this.kawaseUpProg, k3, k2, upOffset * 1.08);
+    this.runKawasePass(this.kawaseUpProg, k2, k1, upOffset * 1.02);
+    this.runKawasePass(this.kawaseUpProg, k1, targetFbo, upOffset);
+    this.unbindQuadAttribs(this.kawaseUpProg);
   }
 
   public render(
@@ -961,17 +1383,18 @@ export class AppleMusicIosWebGLEngine {
     outputHeight: number,
     params: LyricifyRenderParams
   ): void {
-    if (this.disposed || !this.currentArtworkTex) return;
+    if (this.disposed || this.gl.isContextLost() || !this.currentArtworkTex) return;
     if (!this.ensureSurfaces(outputWidth, outputHeight, params.blurScale)) return;
 
     const gl = this.gl;
     const time = params.time;
     const wallTime = params.wallTime;
 
-    // Resolve artwork crossfade progress on real wall-clock time (exact 0.55s even if paused/throttled)
+    // Resolve artwork crossfade progress on real wall-clock time (exact 0.55s even if throttled)
     let transitionMix = 1.0;
     if (this.isTransitioning && this.previousArtworkTex) {
-      const p = (wallTime - this.transitionStartWallTime) / ARTWORK_TRANSITION_SECONDS;
+      const p =
+        (wallTime - this.transitionStartWallTime) / ARTWORK_TRANSITION_SECONDS;
       if (p >= 1.0) {
         this.isTransitioning = false;
         gl.deleteTexture(this.previousArtworkTex);
@@ -982,9 +1405,15 @@ export class AppleMusicIosWebGLEngine {
       }
     }
 
-    // Resolve lyrics mode mix transition on real wall-clock time
+    // Resolve lyrics mode mix transition on real wall-clock time (0.25s smooth morph)
     const desiredLyricsMix = params.isBehindLyrics ? 1.0 : 0.0;
-    if (desiredLyricsMix !== this.lyricsModeTarget) {
+    if (!this.lyricsModeInitialized) {
+      this.lyricsModeInitialized = true;
+      this.lyricsModeTarget = desiredLyricsMix;
+      this.lyricsModeMix = desiredLyricsMix;
+      this.lyricsModeFrom = desiredLyricsMix;
+      this.lyricsModeTransitioning = false;
+    } else if (desiredLyricsMix !== this.lyricsModeTarget) {
       this.lyricsModeTarget = desiredLyricsMix;
       this.lyricsModeFrom = this.lyricsModeMix;
       this.lyricsModeTransitionStartWallTime = wallTime;
@@ -1001,29 +1430,33 @@ export class AppleMusicIosWebGLEngine {
       } else {
         const eased = evaluateStandardEaseInOut(Math.max(0, Math.min(1, p)));
         this.lyricsModeMix =
-          this.lyricsModeFrom + (this.lyricsModeTarget - this.lyricsModeFrom) * eased;
+          this.lyricsModeFrom +
+          (this.lyricsModeTarget - this.lyricsModeFrom) * eased;
       }
     }
 
     const aspect = this.outputWidth / Math.max(1, this.outputHeight);
-    const viewScaleX = aspect >= 1.0 ? 1.0 : 1.0 / aspect;
-    const viewScaleY = aspect >= 1.0 ? aspect : 1.0;
+    const viewScaleX =
+      aspect >= 1.0 ? 1.0 : softViewAxisScale(1.0 / Math.max(1e-4, aspect));
+    const viewScaleY = aspect >= 1.0 ? softViewAxisScale(aspect) : 1.0;
 
     const pinchTexScale = this.isVerticalMesh
       ? PORTRAIT_TEXTURE_SCALE
       : LANDSCAPE_TEXTURE_SCALE;
     const pinchTexOffset = (1.0 - pinchTexScale) * 0.5;
 
-    // Calibrated separable blur radius preserving rich multi-layer fluid color separation
+    // Calibrated Dual-Kawase radius preserving silky Apple Music fluid glow
     const currentBlurSigma =
       ORDINARY_BLUR_SIGMA +
       (LYRICS_BLUR_SIGMA - ORDINARY_BLUR_SIGMA) * this.lyricsModeMix;
     const normalizedSigma =
       (currentBlurSigma / GAUSSIAN_KERNEL_SIGMA) * Math.max(0.35, params.blurScale);
-    const blurScaleX = normalizedSigma * 0.34;
-    const blurScaleY = normalizedSigma * 0.34;
+    const kawaseOffset = Math.max(0.65, Math.min(2.6, 0.85 + normalizedSigma * 0.68));
 
-    const lyricsImageScale = 1.0 + Math.max(0, Math.min(0.42, params.bassPulse));
+    // Lock u_rotationScale to constant 1.0 so u_time * u_rotationScale stays strictly monotonic
+    // and C1-continuous without phase snap-back; bass speed gain is incrementally integrated into `time`.
+    const constantRotationScale = 1.0;
+    const lyricsImageScale = 1.0 + Math.max(0, Math.min(0.12, params.bassPulse));
     const needsOrdinary = this.lyricsModeMix < 0.9999;
     const needsLyrics = this.lyricsModeMix > 0.0001;
 
@@ -1031,43 +1464,68 @@ export class AppleMusicIosWebGLEngine {
     let ordinaryBackdropTex: WebGLTexture;
 
     if (needsOrdinary && needsLyrics) {
-      this.renderBackdrop(
-        this.ordinaryBlurFbo!,
-        time,
-        transitionMix,
-        viewScaleX,
-        viewScaleY,
-        params.rotationScale,
-        1.0,
-        blurScaleX,
-        blurScaleY
-      );
-      this.renderBackdrop(
-        this.verticalBlurFbo!,
-        time,
-        transitionMix,
-        viewScaleX,
-        viewScaleY,
-        params.rotationScale,
-        lyricsImageScale,
-        blurScaleX,
-        blurScaleY
-      );
-      ordinaryBackdropTex = this.ordinaryBlurFbo!.texture;
-      lyricsBackdropTex = this.verticalBlurFbo!.texture;
+      // Lazily allocate ordinaryBlurFbo only during the 0.25s lyricsModeMix transition
+      const ordinaryFbo = this.ensureOrdinaryBlurFbo();
+      this.ordinaryBlurLastUsedWallTime = wallTime;
+
+      if (ordinaryFbo) {
+        this.renderBackdrop(
+          ordinaryFbo,
+          time,
+          transitionMix,
+          viewScaleX,
+          viewScaleY,
+          constantRotationScale,
+          1.0,
+          kawaseOffset * 1.12
+        );
+        this.renderBackdrop(
+          this.outputBlurFbo!,
+          time,
+          transitionMix,
+          viewScaleX,
+          viewScaleY,
+          constantRotationScale,
+          lyricsImageScale,
+          kawaseOffset
+        );
+        ordinaryBackdropTex = ordinaryFbo.texture;
+        lyricsBackdropTex = this.outputBlurFbo!.texture;
+      } else {
+        this.renderBackdrop(
+          this.outputBlurFbo!,
+          time,
+          transitionMix,
+          viewScaleX,
+          viewScaleY,
+          constantRotationScale,
+          lyricsImageScale,
+          kawaseOffset
+        );
+        lyricsBackdropTex = this.outputBlurFbo!.texture;
+        ordinaryBackdropTex = lyricsBackdropTex;
+      }
     } else {
+      // Delayed release of ordinaryBlurFbo once mode transition has settled
+      if (
+        this.ordinaryBlurFbo &&
+        wallTime - this.ordinaryBlurLastUsedWallTime >= ORDINARY_FBO_IDLE_RELEASE_SECONDS
+      ) {
+        this.destroyFbo(this.ordinaryBlurFbo);
+        this.ordinaryBlurFbo = null;
+      }
+
       this.renderBackdrop(
-        this.verticalBlurFbo!,
+        this.outputBlurFbo!,
         time,
         transitionMix,
         viewScaleX,
         viewScaleY,
-        params.rotationScale,
+        constantRotationScale,
         needsLyrics ? lyricsImageScale : 1.0,
-        blurScaleX,
-        blurScaleY
+        kawaseOffset
       );
-      lyricsBackdropTex = this.verticalBlurFbo!.texture;
+      lyricsBackdropTex = this.outputBlurFbo!.texture;
       ordinaryBackdropTex = lyricsBackdropTex;
     }
 
@@ -1083,13 +1541,20 @@ export class AppleMusicIosWebGLEngine {
     gl.bindTexture(gl.TEXTURE_2D, ordinaryBackdropTex);
 
     const lightModeFloat = params.lightMode ? 1.0 : 0.0;
+    const outputDitherStrength = this.supportsHalfFloatFbo ? 1.45 : 1.85;
 
     // 4a. Fullscreen treated backing layer (also guarantees zero gaps at warped mesh borders)
     gl.useProgram(this.fullscreenMatProg.program);
     gl.uniform1i(this.fullscreenMatProg.uniforms.u_source0, 0);
     gl.uniform1i(this.fullscreenMatProg.uniforms.u_source1, 1);
-    gl.uniform1f(this.fullscreenMatProg.uniforms.u_blackScrimAlpha, params.blackScrimAlpha);
-    gl.uniform1f(this.fullscreenMatProg.uniforms.u_outputDitherStrength, 1.0);
+    gl.uniform1f(
+      this.fullscreenMatProg.uniforms.u_blackScrimAlpha,
+      params.blackScrimAlpha
+    );
+    gl.uniform1f(
+      this.fullscreenMatProg.uniforms.u_outputDitherStrength,
+      outputDitherStrength
+    );
     gl.uniform1f(this.fullscreenMatProg.uniforms.u_lyricsModeMix, this.lyricsModeMix);
     gl.uniform1f(this.fullscreenMatProg.uniforms.u_lightMode, lightModeFloat);
     this.bindQuadAttribs(this.fullscreenMatProg);
@@ -1109,8 +1574,14 @@ export class AppleMusicIosWebGLEngine {
       );
       gl.uniform1i(this.pinchMatProg.uniforms.u_source0, 0);
       gl.uniform1i(this.pinchMatProg.uniforms.u_source1, 1);
-      gl.uniform1f(this.pinchMatProg.uniforms.u_blackScrimAlpha, params.blackScrimAlpha);
-      gl.uniform1f(this.pinchMatProg.uniforms.u_outputDitherStrength, 1.0);
+      gl.uniform1f(
+        this.pinchMatProg.uniforms.u_blackScrimAlpha,
+        params.blackScrimAlpha
+      );
+      gl.uniform1f(
+        this.pinchMatProg.uniforms.u_outputDitherStrength,
+        outputDitherStrength
+      );
       gl.uniform1f(this.pinchMatProg.uniforms.u_lyricsModeMix, this.lyricsModeMix);
       gl.uniform1f(this.pinchMatProg.uniforms.u_lightMode, lightModeFloat);
       this.bindPinchAttribs(this.pinchMatProg);
@@ -1130,23 +1601,27 @@ export class AppleMusicIosWebGLEngine {
     this.disposed = true;
     const gl = this.gl;
 
-    this.destroyFbo(this.rotationFbo);
-    this.destroyFbo(this.horizontalBlurFbo);
-    this.destroyFbo(this.verticalBlurFbo);
-    this.destroyFbo(this.ordinaryBlurFbo);
+    this.releaseRenderTargets();
 
-    if (this.currentArtworkTex) gl.deleteTexture(this.currentArtworkTex);
-    if (this.previousArtworkTex) gl.deleteTexture(this.previousArtworkTex);
+    if (!gl.isContextLost()) {
+      if (this.currentArtworkTex) gl.deleteTexture(this.currentArtworkTex);
+      if (this.previousArtworkTex) gl.deleteTexture(this.previousArtworkTex);
 
-    gl.deleteBuffer(this.quadVbo);
-    gl.deleteBuffer(this.quadIbo);
-    gl.deleteBuffer(this.pinchVbo);
-    gl.deleteBuffer(this.pinchIbo);
+      gl.deleteBuffer(this.quadVbo);
+      gl.deleteBuffer(this.quadIbo);
+      gl.deleteBuffer(this.pinchVbo);
+      gl.deleteBuffer(this.pinchIbo);
 
-    gl.deleteProgram(this.artworkFillProg.program);
-    gl.deleteProgram(this.rotationProg.program);
-    gl.deleteProgram(this.blurProg.program);
-    gl.deleteProgram(this.fullscreenMatProg.program);
-    gl.deleteProgram(this.pinchMatProg.program);
+      gl.deleteProgram(this.artworkFillProg.program);
+      gl.deleteProgram(this.artworkBlendProg.program);
+      gl.deleteProgram(this.rotationProg.program);
+      gl.deleteProgram(this.kawaseDownProg.program);
+      gl.deleteProgram(this.kawaseUpProg.program);
+      gl.deleteProgram(this.fullscreenMatProg.program);
+      gl.deleteProgram(this.pinchMatProg.program);
+    }
+
+    this.currentArtworkTex = null;
+    this.previousArtworkTex = null;
   }
 }

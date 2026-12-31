@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useAppReducedMotion } from '../constants/motion';
 
 export interface TextMarqueeProps {
   children: React.ReactNode;
@@ -28,25 +29,44 @@ type MarqueePhase = 'hold-start' | 'scroll' | 'hold-end' | 'fade-out' | 'fade-in
 
 const OVERFLOW_EPSILON_PX = 1.5;
 
-function buildMaskGradient(leftFadePx: number, rightFadePx: number): string {
-  const left = Math.max(0, Math.round(leftFadePx * 10) / 10);
-  const right = Math.max(0, Math.round(rightFadePx * 10) / 10);
+function quantizeHalfPx(px: number): number {
+  return Math.max(0, Math.round(px * 2) / 2);
+}
 
-  if (left <= 0.1 && right <= 0.1) {
+function smoothstep01(t: number): number {
+  const p = Math.max(0, Math.min(1, t));
+  return p * p * (3 - 2 * p);
+}
+
+function buildMaskGradient(leftFadePx: number, rightFadePx: number): string {
+  const left = quantizeHalfPx(leftFadePx);
+  const right = quantizeHalfPx(rightFadePx);
+
+  if (left <= 0.25 && right <= 0.25) {
     return 'none';
   }
 
   const stops: string[] = [];
-  if (left > 0.1) {
-    stops.push(`transparent 0px`, `#000 ${left}px`);
+  if (left > 0.25) {
+    stops.push(
+      'transparent 0px',
+      `rgba(0, 0, 0, 0.34) ${(left * 0.42).toFixed(1)}px`,
+      `rgba(0, 0, 0, 0.78) ${(left * 0.76).toFixed(1)}px`,
+      `#000 ${left.toFixed(1)}px`
+    );
   } else {
-    stops.push(`#000 0px`);
+    stops.push('#000 0px');
   }
 
-  if (right > 0.1) {
-    stops.push(`#000 calc(100% - ${right}px)`, `transparent 100%`);
+  if (right > 0.25) {
+    stops.push(
+      `#000 calc(100% - ${right.toFixed(1)}px)`,
+      `rgba(0, 0, 0, 0.78) calc(100% - ${(right * 0.76).toFixed(1)}px)`,
+      `rgba(0, 0, 0, 0.34) calc(100% - ${(right * 0.42).toFixed(1)}px)`,
+      'transparent 100%'
+    );
   } else {
-    stops.push(`#000 100%`);
+    stops.push('#000 100%');
   }
 
   return `linear-gradient(to right, ${stops.join(', ')})`;
@@ -58,7 +78,7 @@ function buildMaskGradient(leftFadePx: number, rightFadePx: number): string {
  * - 仅在真正溢出时激活「停顿 2.2s → 缓慢匀速左滚 → 末端停顿 → 柔顺淡出复位」循环；
  * - 溢出时容器边缘应用精致 CSS mask-image 羽化渐隐（滚入后左右双边渐隐）；
  * - 鼠标悬停 / 键盘聚焦时平滑减速暂停，避免淡出隐身，方便用户精准点击跳转；
- * - 完整尊重系统 prefers-reduced-motion 偏好。
+ * - 遵循应用内「减弱界面动画」偏好设置，不受 Windows 系统精简动画误杀。
  */
 export const TextMarquee: React.FC<TextMarqueeProps> = ({
   children,
@@ -76,41 +96,22 @@ export const TextMarquee: React.FC<TextMarqueeProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
 
-  const [overflowPx, setOverflowPx] = useState(0);
+  const [isOverflowing, setIsOverflowing] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
-  const [reducedMotion, setReducedMotion] = useState<boolean>(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return false;
-    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  });
+  const reducedMotion = useAppReducedMotion();
 
+  const overflowPxRef = useRef(0);
+  const onOverflowSyncRef = useRef<(() => void) | null>(null);
   const pausedRef = useRef(false);
   const lastMaskRef = useRef<string>('');
-
-  const isOverflowing = overflowPx > OVERFLOW_EPSILON_PX;
 
   useEffect(() => {
     pausedRef.current = pauseOnHover && isPaused;
   }, [pauseOnHover, isPaused]);
 
-  // 监听 prefers-reduced-motion 系统偏好变化
-  useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return;
-    const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
-    const onChange = (event: MediaQueryListEvent) => {
-      setReducedMotion(event.matches);
-    };
-    setReducedMotion(mql.matches);
-    if (typeof mql.addEventListener === 'function') {
-      mql.addEventListener('change', onChange);
-      return () => mql.removeEventListener('change', onChange);
-    }
-    mql.addListener(onChange);
-    return () => mql.removeListener(onChange);
-  }, []);
-
   const measureRef = useRef<() => void>(() => {});
 
-  // 挂载时建立一次 ResizeObserver 持续追踪容器与内容宽度（避免父级重渲染反复重建）
+  // 挂载时建立 ResizeObserver + 动态字体 loadingdone + 可见性恢复监听（同坐标系测量，免疫祖先 scale 动画）
   useLayoutEffect(() => {
     const containerEl = containerRef.current;
     const trackEl = trackRef.current;
@@ -120,17 +121,34 @@ export const TextMarquee: React.FC<TextMarqueeProps> = ({
 
     const measure = () => {
       if (cancelled) return;
-      const containerWidth = containerEl.getBoundingClientRect().width;
-      const contentWidth = Math.max(
-        trackEl.scrollWidth,
-        trackEl.getBoundingClientRect().width
-      );
+      // 统一使用不受祖先 CSS transform: scale 影响的布局像素同坐标系（clientWidth vs scrollWidth/offsetWidth）
+      let padX = 0;
+      if (typeof window !== 'undefined') {
+        const cs = window.getComputedStyle(containerEl);
+        padX =
+          (Number.parseFloat(cs.paddingLeft) || 0) +
+          (Number.parseFloat(cs.paddingRight) || 0);
+      }
+      const containerWidth = Math.max(0, containerEl.clientWidth - padX);
+      if (containerWidth <= 1) {
+        overflowPxRef.current = 0;
+        setIsOverflowing((prev) => (prev ? false : prev));
+        return;
+      }
+      const contentWidth = Math.max(trackEl.scrollWidth, trackEl.offsetWidth);
       const rawOverflow = contentWidth - containerWidth;
       const nextOverflow = rawOverflow > OVERFLOW_EPSILON_PX ? rawOverflow : 0;
+      const nextIsOverflowing = nextOverflow > OVERFLOW_EPSILON_PX;
 
-      setOverflowPx((prev) =>
-        Math.abs(prev - nextOverflow) > 0.5 ? nextOverflow : prev
+      const prevOverflow = overflowPxRef.current;
+      overflowPxRef.current = nextOverflow;
+      setIsOverflowing((prev) =>
+        prev === nextIsOverflowing ? prev : nextIsOverflowing
       );
+
+      if (Math.abs(prevOverflow - nextOverflow) > 0.25) {
+        onOverflowSyncRef.current?.();
+      }
     };
 
     measureRef.current = measure;
@@ -142,15 +160,35 @@ export const TextMarquee: React.FC<TextMarqueeProps> = ({
     ro.observe(containerEl);
     ro.observe(trackEl);
 
-    if (typeof document !== 'undefined' && document.fonts?.ready) {
-      void document.fonts.ready.then(() => {
+    const fontSet = typeof document !== 'undefined' ? document.fonts : undefined;
+    if (fontSet?.ready) {
+      void fontSet.ready.then(() => {
         measure();
       });
+    }
+    const onFontLoadingDone = () => {
+      measure();
+    };
+    fontSet?.addEventListener?.('loadingdone', onFontLoadingDone);
+    fontSet?.addEventListener?.('loadingerror', onFontLoadingDone);
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        measure();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
     }
 
     return () => {
       cancelled = true;
       ro.disconnect();
+      fontSet?.removeEventListener?.('loadingdone', onFontLoadingDone);
+      fontSet?.removeEventListener?.('loadingerror', onFontLoadingDone);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
   }, []);
 
@@ -175,14 +213,16 @@ export const TextMarquee: React.FC<TextMarqueeProps> = ({
 
     // 未溢出：彻底静止左对齐、无羽化裁切、零动画开销
     if (!isOverflowing) {
+      onOverflowSyncRef.current = null;
       trackEl.style.transform = 'translate3d(0px, 0px, 0px)';
       trackEl.style.opacity = '1';
       applyMask(0, 0);
       return;
     }
 
-    // 尊重 prefers-reduced-motion：静止左对齐，仅保留右侧柔和羽化提示溢出
+    // 遵循应用内减弱动画偏好：静止左对齐，仅保留右侧柔和羽化提示溢出
     if (reducedMotion) {
+      onOverflowSyncRef.current = null;
       trackEl.style.transform = 'translate3d(0px, 0px, 0px)';
       trackEl.style.opacity = '1';
       applyMask(0, fadeWidth);
@@ -204,14 +244,30 @@ export const TextMarquee: React.FC<TextMarqueeProps> = ({
     const safeEndPause = Math.max(0, endPauseMs);
 
     const paint = () => {
+      const currentOverflow = Math.max(0, overflowPxRef.current);
+      if (offset > currentOverflow) {
+        offset = currentOverflow;
+      }
       trackEl.style.transform = `translate3d(${(-offset).toFixed(2)}px, 0px, 0px)`;
       trackEl.style.opacity = opacity.toFixed(3);
 
-      // 起点右侧羽化；滚入后左右双边羽化；抵达末端时右侧柔顺收拢
-      const leftFade = Math.min(fadeWidth, offset * 1.4);
-      const remaining = Math.max(0, overflowPx - offset);
-      const rightFade = Math.min(fadeWidth, remaining * 1.4);
+      // 起点右侧羽化；滚入后左右双边余弦渐隐（0.9 柔和斜率 + 0.5px 量化节流）；抵达末端时右侧收拢
+      const leftFade = quantizeHalfPx(Math.min(fadeWidth, offset * 0.9));
+      const remaining = Math.max(0, currentOverflow - offset);
+      const rightFade = quantizeHalfPx(Math.min(fadeWidth, remaining * 0.9));
       applyMask(leftFade, rightFade);
+    };
+
+    // 窗口连续拖拽 Resize 时实时平滑钳制 offset 与遮罩，绝不重启状态机或瞬移跳回起点
+    onOverflowSyncRef.current = () => {
+      const currentOverflow = Math.max(0, overflowPxRef.current);
+      if (offset > currentOverflow) {
+        offset = currentOverflow;
+      } else if (phase === 'hold-end' && offset < currentOverflow - 0.5) {
+        phase = 'scroll';
+        phaseElapsed = 0;
+      }
+      paint();
     };
 
     paint();
@@ -227,6 +283,10 @@ export const TextMarquee: React.FC<TextMarqueeProps> = ({
       const rawDt = now - lastTimestamp;
       lastTimestamp = now;
       const dt = document.hidden ? 0 : Math.min(rawDt, 50);
+      const currentOverflow = Math.max(0, overflowPxRef.current);
+      if (offset > currentOverflow) {
+        offset = currentOverflow;
+      }
 
       // 鼠标悬停/聚焦时平滑减速至 0，移出后平滑恢复至 1
       const targetFactor = pausedRef.current ? 0 : 1;
@@ -249,7 +309,7 @@ export const TextMarquee: React.FC<TextMarqueeProps> = ({
             offset = 0;
             phase = 'hold-start';
           } else {
-            phase = offset >= overflowPx - 0.5 ? 'hold-end' : 'scroll';
+            phase = offset >= currentOverflow - 0.5 ? 'hold-end' : 'scroll';
           }
           phaseElapsed = 0;
         }
@@ -271,24 +331,38 @@ export const TextMarquee: React.FC<TextMarqueeProps> = ({
           }
         } else if (phase === 'scroll') {
           opacity = 1;
-          offset += (safeSpeed * effDt) / 1000;
-          if (offset >= overflowPx) {
-            offset = overflowPx;
+          const rampPx = Math.min(14, currentOverflow * 0.2);
+          const distToEdge = Math.min(
+            offset,
+            Math.max(0, currentOverflow - offset)
+          );
+          const edgeEnvelope =
+            rampPx > 0.001 && distToEdge < rampPx
+              ? 0.45 + 0.55 * Math.sin((distToEdge / rampPx) * (Math.PI / 2))
+              : 1;
+          offset += (safeSpeed * edgeEnvelope * effDt) / 1000;
+          if (offset >= currentOverflow) {
+            offset = currentOverflow;
             phase = 'hold-end';
             phaseElapsed = 0;
           }
         } else if (phase === 'hold-end') {
-          offset = overflowPx;
-          opacity = 1;
-          phaseElapsed += effDt;
-          if (phaseElapsed >= safeEndPause) {
-            phase = 'fade-out';
+          if (offset < currentOverflow - 0.5) {
+            phase = 'scroll';
             phaseElapsed = 0;
+          } else {
+            offset = currentOverflow;
+            opacity = 1;
+            phaseElapsed += effDt;
+            if (phaseElapsed >= safeEndPause) {
+              phase = 'fade-out';
+              phaseElapsed = 0;
+            }
           }
         } else if (phase === 'fade-out') {
           phaseElapsed += effDt;
           const progress = Math.min(1, phaseElapsed / safeFadeOut);
-          opacity = 1 - progress;
+          opacity = 1 - smoothstep01(progress);
           if (progress >= 1) {
             offset = 0;
             opacity = 0;
@@ -299,7 +373,7 @@ export const TextMarquee: React.FC<TextMarqueeProps> = ({
           offset = 0;
           phaseElapsed += effDt;
           const progress = Math.min(1, phaseElapsed / safeFadeIn);
-          opacity = progress;
+          opacity = smoothstep01(progress);
           if (progress >= 1) {
             opacity = 1;
             phase = 'hold-start';
@@ -314,11 +388,11 @@ export const TextMarquee: React.FC<TextMarqueeProps> = ({
 
     rafId = window.requestAnimationFrame(tick);
     return () => {
+      onOverflowSyncRef.current = null;
       window.cancelAnimationFrame(rafId);
     };
   }, [
     isOverflowing,
-    overflowPx,
     reducedMotion,
     resetKey,
     pauseMs,

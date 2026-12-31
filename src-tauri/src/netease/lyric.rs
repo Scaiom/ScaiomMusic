@@ -870,4 +870,70 @@ mod tests {
         assert_eq!(resolve_ncm_song_id(0, "ncm:26305527"), 26_305_527);
         assert_eq!(resolve_ncm_song_id(101, "999"), 101);
     }
+
+    #[test]
+    fn test_ncm_ive_ott_credits_and_solo_narrative_do_not_invert_duet() {
+        // 1) YRC 带片头英文/韩文制作与版权行：全部过滤，独唱正文左对齐且 has_duet=false
+        let yrc = "\
+[0,1000](0,1000,0)Original Title : OTT
+[1000,1000](1000,1000,0)Original Writers : RYAN JHUN/Gustav Nyström/von tiger/Canto
+[2000,1000](2000,1000,0)Original Publisher : Marcan Entertainment
+[3000,1000](3000,1000,0)Sub-Publisher : Musikade/Sony Music Publishing Korea, Copyright Control
+[4000,1000](4000,1000,0)Vocal Directed by : Kriz
+[5000,1000](5000,1000,0)Recorded by : 양영은 at Ingrid Studio
+[6000,1000](6000,1000,0)작사 : 장원영
+[10000,2000](10000,1000,0)왜 (11000,1000,0)그럴까
+[13000,2000](13000,1000,0)넌 또 (14000,1000,0)배시시 웃어
+[16000,2000](16000,2000,0)Over the top
+";
+        let ott_bundle = NeteaseRawLyricBundle {
+            yrc: yrc.to_string(),
+            ..Default::default()
+        };
+        let ott_parsed = parse_netease_lyric_bundle(&ott_bundle);
+        assert!(!ott_parsed.has_duet);
+        assert_eq!(ott_parsed.lines.len(), 3);
+        assert_eq!(ott_parsed.lines[0].text, "왜 그럴까");
+        assert!(ott_parsed.lines.iter().all(|l| !l.is_duet));
+
+        // 2) 独唱 LRC 中出现两句带冒号叙事台词 + 15 句普通歌词：原句完整保留且 has_duet=false
+        let mut solo_lrc = String::from(
+            "[00:05.00]妈妈说：别怕黑\n\
+             [00:09.00]爸爸说：往前走\n",
+        );
+        for i in 0..15 {
+            let sec = 13 + i * 3;
+            solo_lrc.push_str(&format!("[00:{sec:02}.00]独唱正文第{}句\n", i + 1));
+        }
+        let solo_bundle = NeteaseRawLyricBundle {
+            lrc: solo_lrc,
+            ..Default::default()
+        };
+        let solo_parsed = parse_netease_lyric_bundle(&solo_bundle);
+        assert!(!solo_parsed.has_duet);
+        assert_eq!(solo_parsed.lines.len(), 17);
+        assert_eq!(solo_parsed.lines[0].text, "妈妈说：别怕黑");
+        assert_eq!(solo_parsed.lines[1].text, "爸爸说：往前走");
+        assert!(solo_parsed.lines.iter().all(|l| !l.is_duet));
+
+        // 3) 真实多轮交替人名对唱依然正常识别
+        let duet_bundle = NeteaseRawLyricBundle {
+            lrc: "\
+[00:05.00]周杰伦：半夜睡不着觉
+[00:09.00]温岚：把心情哼成歌
+[00:13.00]周杰伦：只好到屋顶找另一个梦境
+[00:17.00]温岚：睡梦中被敲醒
+"
+            .to_string(),
+            ..Default::default()
+        };
+        let duet_parsed = parse_netease_lyric_bundle(&duet_bundle);
+        assert!(duet_parsed.has_duet);
+        assert_eq!(duet_parsed.lines[0].text, "半夜睡不着觉");
+        assert!(!duet_parsed.lines[0].is_duet);
+        assert_eq!(duet_parsed.lines[1].text, "把心情哼成歌");
+        assert!(duet_parsed.lines[1].is_duet);
+        assert!(!duet_parsed.lines[2].is_duet);
+        assert!(duet_parsed.lines[3].is_duet);
+    }
 }

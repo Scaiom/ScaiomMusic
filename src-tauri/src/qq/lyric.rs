@@ -217,11 +217,28 @@ const CREDIT_PREFIXES: &[&str] = &[
     "op",
     "sp",
     "op/sp",
+    "sp/op",
     "原唱",
     "翻唱",
     "演唱",
     "歌手",
     "专辑",
+    "词曲作者",
+    "词作者",
+    "曲作者",
+    "原词曲",
+    "母带工程",
+    "录音工程",
+    "混音工程",
+    "配唱",
+    "编曲制作",
+    "制作团队",
+    "音乐制作人",
+    "出品方",
+    "联合出品方",
+    "宣传统筹",
+    "推广统筹",
+    "商业授权",
     "lyricist",
     "lyrics",
     "lyrics by",
@@ -247,6 +264,67 @@ const CREDIT_PREFIXES: &[&str] = &[
     "strings",
     "keyboard",
     "backing vocals",
+    "original title",
+    "original writer",
+    "original writers",
+    "original publisher",
+    "sub-publisher",
+    "sub publisher",
+    "published by",
+    "publisher",
+    "administered by",
+    "vocal directed by",
+    "vocal director",
+    "background vocals",
+    "background vocal",
+    "background vocals by",
+    "digital editing",
+    "digital edited by",
+    "engineered for mix",
+    "engineered for mix by",
+    "engineered by",
+    "recorded at",
+    "mixed at",
+    "mastered at",
+    "all instruments",
+    "all instruments by",
+    "programming",
+    "computer programming",
+    "synthesizer",
+    "strings arranged by",
+    "brass arranged by",
+    "chorus",
+    "copyright",
+    "executive producer",
+    "co-producer",
+    "a&r",
+    "studio",
+    "작사",
+    "작곡",
+    "편곡",
+    "노래",
+    "보컬",
+    "코러스",
+    "프로듀서",
+    "믹싱",
+    "마스터링",
+    "레코딩",
+    "녹음",
+    "기타",
+    "베이스",
+    "드럼",
+    "피아노",
+    "스트링",
+    "신디사이저",
+    "디렉터",
+    "보컬 디렉터",
+    "편집",
+    "作詞",
+    "編曲",
+    "歌",
+    "唄",
+    "歌唱",
+    "コーラス",
 ];
 
 /// 歌词缓存来源标记（用于区分 QQ 官方逐字版与 AMLL TTML 增强版）。
@@ -288,7 +366,7 @@ pub struct AmllOfflineStatus {
     pub circuit_breaker_cooldown_secs: u64,
 }
 
-const LYRIC_CACHE_SCHEMA_VERSION: u32 = 1;
+const LYRIC_CACHE_SCHEMA_VERSION: u32 = 2;
 const LYRIC_MEM_LRU_CAPACITY: usize = 256;
 pub(crate) const AMLL_MIRROR_TIMEOUT: Duration = Duration::from_millis(1800);
 pub(crate) const AMLL_GRACE_WINDOW: Duration = Duration::from_millis(300);
@@ -1789,6 +1867,20 @@ fn is_metadata_noise(text: &str, start_ms: u64, is_leading: bool) -> bool {
         return true;
     }
 
+    // 片头窗口过滤典型的跨行版权商 / 出版发行声明噪声（如未带冒号前缀的续行）
+    if is_leading || start_ms <= 15_000 {
+        let lower = t.to_ascii_lowercase();
+        if lower.contains("music publishing")
+            || lower.contains("copyright control")
+            || lower.contains("administered by")
+            || lower.contains("all rights reserved")
+            || lower.contains("publishing korea")
+            || lower.contains("warner chappell")
+        {
+            return true;
+        }
+    }
+
     // 仅在开头 2 秒内、尚未进入正式歌词前过滤 "歌名 - 歌手" 标题行
     if is_leading && start_ms <= 2000 && looks_like_title_artist_header(t) {
         return true;
@@ -1825,6 +1917,33 @@ fn is_credit_line(t: &str) -> bool {
         let trimmed_after = after_prefix.trim_start();
         if trimmed_after.starts_with(':') || trimmed_after.starts_with('：') {
             return true;
+        }
+    }
+
+    // 通用英文 "<头衔> by : <姓名>" 演职员行（如 "Vocal Directed by : Kriz"、"Digital Edited by : ..."）
+    if let Some(colon_pos) = t.find([':', '：']) {
+        let before = t[..colon_pos].trim();
+        let tokens: Vec<&str> = before.split_whitespace().collect();
+        if !tokens.is_empty()
+            && tokens
+                .last()
+                .is_some_and(|w| w.eq_ignore_ascii_case("by"))
+            && tokens.iter().all(|w| {
+                *w == "&"
+                    || *w == "/"
+                    || (w
+                        .bytes()
+                        .all(|b| b.is_ascii_alphabetic() || matches!(b, b'-' | b'/' | b'&' | b'.'))
+                        && w.bytes().any(|b| b.is_ascii_alphabetic()))
+            })
+        {
+            let word_count = tokens
+                .iter()
+                .filter(|w| w.bytes().any(|b| b.is_ascii_alphabetic()))
+                .count();
+            if (2..=4).contains(&word_count) {
+                return true;
+            }
         }
     }
 
@@ -1869,8 +1988,10 @@ struct TtmlAgentState {
 }
 
 impl TtmlAgentState {
-    fn new(agents: HashMap<String, String>) -> Self {
-        let is_duet_song = agents.len() > 1;
+    fn new(agents: HashMap<String, String>, used_non_group_agents: usize) -> Self {
+        // 仅当 <body> 内实际登场了至少 2 个不同的非 group 声部时才开启对唱模式，
+        // 避免模板在 <head> 同时声明 v1+v2 但独唱 <body> 全曲只标了 v2 导致整首歌右对齐反转。
+        let is_duet_song = used_non_group_agents >= 2;
         Self {
             agents,
             is_duet_song,
@@ -1883,29 +2004,35 @@ impl TtmlAgentState {
         if !self.is_duet_song {
             return false;
         }
-        if let Some(id) = agent_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(agent_type) = self.agents.get(id) {
-                if agent_type.eq_ignore_ascii_case("person") {
-                    match &self.current_person_id {
-                        None => {
-                            self.current_person_id = Some(id.to_string());
-                        }
-                        Some(prev) if prev != id => {
-                            self.is_flipped = !self.is_flipped;
-                            self.current_person_id = Some(id.to_string());
-                        }
-                        _ => {}
+        // 多声部 TTML 中未标注 ttm:agent 的 <p> 默认归属主声部左对齐，不沿用粘滞 is_flipped
+        let Some(id) = agent_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+
+        if let Some(agent_type) = self.agents.get(id) {
+            if agent_type.eq_ignore_ascii_case("person") {
+                match &self.current_person_id {
+                    None => {
+                        self.current_person_id = Some(id.to_string());
                     }
-                } else if agent_type.eq_ignore_ascii_case("group") {
-                    return false;
-                } else if agent_type.eq_ignore_ascii_case("other") {
-                    return true;
+                    Some(prev) if prev != id => {
+                        self.is_flipped = !self.is_flipped;
+                        self.current_person_id = Some(id.to_string());
+                    }
+                    _ => {}
                 }
-            } else if id.eq_ignore_ascii_case("v2") {
+                return self.is_flipped;
+            } else if agent_type.eq_ignore_ascii_case("group") {
+                return false;
+            } else if agent_type.eq_ignore_ascii_case("other") {
                 return true;
             }
         }
-        self.is_flipped
+
+        if id.eq_ignore_ascii_case("v2") {
+            return true;
+        }
+        false
     }
 }
 
@@ -2291,7 +2418,27 @@ pub fn parse_ttml_content(xml: &str) -> Option<ParsedLyrics> {
             .unwrap_or(p.start_ms)
     });
 
-    let mut agent_state = TtmlAgentState::new(agents);
+    // 先统计 <body> 内实际有歌词正文且引用到的非 group 声部 ID 集合，防止仅 <head> 声明双声部的独唱曲误反转
+    let mut used_non_group_agents: HashSet<String> = HashSet::new();
+    for p in &raw_paragraphs {
+        let has_content = !p.main.words.is_empty()
+            || !p.main.plain_text.trim().is_empty()
+            || !p.bg.words.is_empty()
+            || !p.bg.plain_text.trim().is_empty();
+        if !has_content {
+            continue;
+        }
+        if let Some(id) = p.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let is_group = agents
+                .get(id)
+                .is_some_and(|t| t.eq_ignore_ascii_case("group"));
+            if !is_group {
+                used_non_group_agents.insert(id.to_string());
+            }
+        }
+    }
+
+    let mut agent_state = TtmlAgentState::new(agents, used_non_group_agents.len());
     let mut lines: Vec<LyricLine> = Vec::with_capacity(raw_paragraphs.len() * 2);
 
     for p in raw_paragraphs {
@@ -2389,6 +2536,24 @@ pub fn parse_ttml_content(xml: &str) -> Option<ParsedLyrics> {
     }
 
     lines.sort_by_key(|l| (l.start_ms, l.is_background as u8));
+
+    // 最终兜底：若所有非背景主唱行全部为 is_duet == true（无任何一行左声部主唱），自动归零为单声部左对齐
+    let mut lead_count = 0usize;
+    let mut left_lead_count = 0usize;
+    for line in &lines {
+        if !line.is_background {
+            lead_count += 1;
+            if !line.is_duet {
+                left_lead_count += 1;
+            }
+        }
+    }
+    if lead_count > 0 && left_lead_count == 0 {
+        for line in &mut lines {
+            line.is_duet = false;
+        }
+    }
+
     let is_word_by_word = lines.iter().any(|l| !l.words.is_empty());
     let has_trans = lines.iter().any(|l| l.trans.is_some());
     let has_roma = lines.iter().any(|l| l.roma.is_some());
@@ -2450,44 +2615,116 @@ pub(crate) fn apply_duet_and_bg_heuristics(lines: &mut [LyricLine]) {
         return;
     }
 
-    // 1. 探测声部标签（如 "男："/"女："/"合：" 或 "Taylor Swift："/"Brendon Urie："）
+    // 1. 探测声部标签（如 "男："/"女："/"合：" 或 "周杰伦："/"温岚："）
     let mut detected_tags: Vec<Option<(String, usize)>> = Vec::with_capacity(lines.len());
     let mut solo_speakers: Vec<String> = Vec::new();
+    let mut solo_counts: HashMap<String, usize> = HashMap::new();
+    let mut solo_runs: Vec<String> = Vec::new();
+    let mut has_explicit_role_tag = false;
+    let mut last_tagged_idx: Option<usize> = None;
 
-    for line in lines.iter() {
+    for (idx, line) in lines.iter().enumerate() {
         if let Some((speaker, body_offset)) = extract_speaker_prefix(&line.text) {
             let norm = speaker.to_ascii_lowercase();
-            let is_group = is_group_speaker_tag(&norm);
-            if !is_group && !solo_speakers.contains(&norm) {
-                solo_speakers.push(norm.clone());
+            if is_explicit_voice_role_tag(&norm) {
+                has_explicit_role_tag = true;
             }
+            let is_group = is_group_speaker_tag(&norm);
+            if !is_group {
+                if !solo_speakers.contains(&norm) {
+                    solo_speakers.push(norm.clone());
+                }
+                *solo_counts.entry(norm.clone()).or_insert(0) += 1;
+                if solo_runs.last().map(String::as_str) != Some(norm.as_str()) {
+                    solo_runs.push(norm.clone());
+                }
+            }
+            last_tagged_idx = Some(idx);
             detected_tags.push(Some((norm, body_offset)));
         } else {
             detected_tags.push(None);
         }
     }
 
-    let enable_duet = solo_speakers.len() >= 2;
-    let first_speaker = solo_speakers.first().cloned().unwrap_or_default();
-    let mut current_is_duet = false;
+    // 区分显式声部角色标签与推断人名标签：
+    // 仅靠推断人名标签时，必须至少有 2 个不同的独唱标签各自出现 >= 2 次，或出现明确的 A -> B -> A 交替往返，
+    // 绝不允许片头几个只出现 1 次的一次性前缀误激活对唱模式。
+    let frequent_solo_count = solo_counts.values().filter(|&&c| c >= 2).count();
+    let has_alternation = has_speaker_alternation(&solo_runs);
+    let candidate_duet = solo_speakers.len() >= 2
+        && (has_explicit_role_tag || frequent_solo_count >= 2 || has_alternation);
 
-    for (idx, line) in lines.iter_mut().enumerate() {
-        if enable_duet {
-            if let Some((tag, body_offset)) = &detected_tags[idx] {
+    let mut confirmed_duet = false;
+    let mut tentative_is_duet: Vec<bool> = vec![false; lines.len()];
+
+    if candidate_duet {
+        let first_speaker = solo_speakers.first().cloned().unwrap_or_default();
+        let trailing_untagged = last_tagged_idx
+            .map(|last| lines.len().saturating_sub(last + 1))
+            .unwrap_or(0);
+        let suppress_trailing_sticky_duet = trailing_untagged > 8;
+
+        let mut current_is_duet = false;
+        let mut left_lead = 0usize;
+        let mut right_lead = 0usize;
+
+        for (idx, line) in lines.iter().enumerate() {
+            let line_is_duet = if let Some((tag, _)) = &detected_tags[idx] {
                 if is_group_speaker_tag(tag) {
                     current_is_duet = false;
                 } else {
                     current_is_duet = tag != &first_speaker;
                 }
+                current_is_duet
+            } else if suppress_trailing_sticky_duet
+                && last_tagged_idx.is_some_and(|last| idx > last)
+            {
+                // 连续超过 8 行无标签且后续再无任何声部标签直到曲末：不让 current_is_duet = true 无限黏滞传染
+                current_is_duet = false;
+                false
+            } else {
+                current_is_duet
+            };
+
+            tentative_is_duet[idx] = line_is_duet;
+
+            let candidate_text = match &detected_tags[idx] {
+                Some((_, body_offset)) if *body_offset < line.text.len() => {
+                    line.text[*body_offset..].trim_start()
+                }
+                _ => line.text.as_str(),
+            };
+            let is_bg = line.is_background || is_bracket_bg_text(candidate_text);
+            if !is_bg {
+                if line_is_duet {
+                    right_lead += 1;
+                } else {
+                    left_lead += 1;
+                }
+            }
+        }
+
+        let total_lead = left_lead + right_lead;
+        // 比例不变量校验：必须同时存在左右声部主唱行，且主唱行数 >= 5 时右声部占比不得 >= 80%
+        confirmed_duet = left_lead > 0
+            && right_lead > 0
+            && !(total_lead >= 5 && right_lead * 5 >= total_lead * 4);
+    }
+
+    for (idx, line) in lines.iter_mut().enumerate() {
+        if confirmed_duet {
+            if let Some((_, body_offset)) = &detected_tags[idx] {
                 strip_leading_prefix_from_line(line, *body_offset);
             }
-            line.is_duet = current_is_duet;
+            line.is_duet = tentative_is_duet[idx];
+        } else {
+            line.is_duet = false;
         }
 
         // 2. Lyricify BackgroundVocals 风格：整行被圆括号/方括号包裹的短伴唱自动识别为背景人声
         let trimmed = line.text.trim();
         let char_len = trimmed.chars().count();
-        if char_len >= 3 && char_len <= 64 && !trimmed.contains("纯音乐") {
+        if (3..=64).contains(&char_len) && !trimmed.contains("纯音乐") {
             let mut candidate = trimmed.to_string();
             let mut candidate_words = line.words.clone();
             unwrap_outer_brackets_in_place(&mut candidate, &mut candidate_words);
@@ -2500,18 +2737,141 @@ pub(crate) fn apply_duet_and_bg_heuristics(lines: &mut [LyricLine]) {
     }
 }
 
+fn is_bracket_bg_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    let char_len = trimmed.chars().count();
+    if !(3..=64).contains(&char_len) || trimmed.contains("纯音乐") {
+        return false;
+    }
+    let mut candidate = trimmed.to_string();
+    let mut dummy_words = Vec::new();
+    unwrap_outer_brackets_in_place(&mut candidate, &mut dummy_words);
+    candidate != trimmed && !candidate.is_empty()
+}
+
+/// 检查合并相邻重复后的独唱标签序列是否出现 `A -> B -> A` 交替往返。
+fn has_speaker_alternation(runs: &[String]) -> bool {
+    if runs.len() < 3 {
+        return false;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for speaker in runs {
+        if !seen.insert(speaker.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_explicit_voice_role_tag(norm: &str) -> bool {
+    matches!(
+        norm,
+        "男" | "女"
+            | "男声"
+            | "女声"
+            | "合"
+            | "合唱"
+            | "主唱"
+            | "男1"
+            | "男2"
+            | "女1"
+            | "女2"
+            | "v1"
+            | "v2"
+            | "male"
+            | "female"
+            | "duet"
+    )
+}
+
 fn is_group_speaker_tag(norm: &str) -> bool {
-    matches!(norm, "合" | "合唱" | "众" | "all" | "both" | "chorus" | "together")
-        || norm.contains('/')
+    matches!(
+        norm,
+        "合" | "合唱" | "众" | "all" | "both" | "chorus" | "together" | "duet"
+    ) || norm.contains('/')
         || norm.contains('&')
         || norm.contains('、')
         || norm.contains('+')
 }
 
+fn ends_with_narrative_verb(speaker: &str, norm: &str) -> bool {
+    const CJK_NARRATIVE_VERBS: &[char] = &[
+        '说', '道', '问', '答', '唱', '喊', '想', '讲', '写', '曰', '云',
+    ];
+    if speaker
+        .chars()
+        .last()
+        .is_some_and(|ch| CJK_NARRATIVE_VERBS.contains(&ch))
+    {
+        return true;
+    }
+
+    const EN_NARRATIVE_VERBS: &[&str] = &[
+        "says",
+        "said",
+        "asked",
+        "told",
+        "cried",
+        "whispered",
+        "wrote",
+    ];
+    if let Some(last_word) = norm.split_whitespace().last() {
+        let clean_last = last_word.trim_matches(|c: char| !c.is_ascii_alphabetic());
+        if EN_NARRATIVE_VERBS.contains(&clean_last) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn contains_credit_keyword(norm: &str) -> bool {
+    for token in norm.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token.is_empty() {
+            continue;
+        }
+        let is_credit = token == "by"
+            || token == "written"
+            || token.contains("title")
+            || token.contains("writer")
+            || token.contains("publisher")
+            || token.contains("publishing")
+            || token.starts_with("director")
+            || token == "directed"
+            || token.contains("studio")
+            || token.starts_with("engineer")
+            || token == "edit"
+            || token.starts_with("edited")
+            || token.starts_with("editing")
+            || token.starts_with("editor")
+            || token.starts_with("record")
+            || token == "mix"
+            || token.starts_with("mixed")
+            || token.starts_with("mixing")
+            || token.starts_with("mixer")
+            || token.starts_with("master")
+            || token.starts_with("arrang")
+            || token.starts_with("compos")
+            || token.starts_with("produc")
+            || token.contains("copyright")
+            || token.starts_with("admin")
+            || token.starts_with("instrument")
+            || token.starts_with("program");
+        if is_credit {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_speaker_prefix(text: &str) -> Option<(String, usize)> {
     let trimmed = text.trim_start();
+    if is_credit_line(trimmed) {
+        return None;
+    }
+
     let leading_ws = text.len() - trimmed.len();
-    let colon_pos = trimmed.find('：').or_else(|| trimmed.find(':'))?;
+    let colon_pos = trimmed.find(['：', ':'])?;
     let colon_len = if trimmed[colon_pos..].starts_with('：') {
         '：'.len_utf8()
     } else {
@@ -2525,7 +2885,7 @@ fn extract_speaker_prefix(text: &str) -> Option<(String, usize)> {
     }
 
     let speaker_chars = speaker.chars().count();
-    if speaker_chars > 22 {
+    if speaker_chars > 16 {
         return None;
     }
     // 排除时间戳、标点长句或常见语气词
@@ -2536,6 +2896,17 @@ fn extract_speaker_prefix(text: &str) -> Option<(String, usize)> {
         return None;
     }
     if speaker.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+
+    let norm = speaker.to_ascii_lowercase();
+    if !is_explicit_voice_role_tag(&norm) && ends_with_narrative_verb(speaker, &norm) {
+        return None;
+    }
+    if contains_credit_keyword(&norm) {
+        return None;
+    }
+    if speaker.is_ascii() && speaker.split_whitespace().count() > 3 {
         return None;
     }
 
@@ -3074,6 +3445,211 @@ mod tests {
         assert_eq!(
             cached_next_play.lyrics.lines[0].trans.as_deref(),
             Some("QQ 译文")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ive_ott_multilingual_credits_do_not_trigger_false_duet() {
+        let lrc = "\
+[00:00.00]OTT - IVE (아이브)
+[00:00.40]Original Title : OTT
+[00:00.80]Original Writers : RYAN JHUN/Gustav Nyström/von tiger/Canto
+[00:01.20]Original Publisher : Marcan Entertainment/BMG Rights Management
+[00:01.60]Sub-Publisher : Musikade/Sony Music Publishing Korea, Copyright Control
+[00:02.00]Sony Music Publishing Korea, Copyright Control
+[00:02.40]Administered by Warner Chappell Music
+[00:02.80]Vocal Directed by : Kriz
+[00:03.20]Background Vocals by : Kriz
+[00:03.60]Recorded by : 양영은 at Ingrid Studio
+[00:04.00]Digital Edited by : 양영은 at Ingrid Studio
+[00:04.40]Engineered for Mix by : 강선영 at Ingrid Studio
+[00:04.80]작사 : 장원영
+[00:05.20]작곡 : RYAN JHUN
+[00:05.60]편곡 : RYAN JHUN
+[00:10.00]왜 그럴까
+[00:13.00]넌 또 배시시 웃어
+[00:16.00]내 맘도 모르고
+[00:19.00]Over the top
+[00:22.00]하루 종일 네 생각뿐이야
+[00:25.00]눈을 감아도 떠올라
+";
+        let parsed = parse_lyric_bundle(lrc, "", "");
+        assert!(!parsed.has_duet, "solo song with intro credits must not be duet");
+        assert_eq!(parsed.lines.len(), 6, "all intro credit/publisher lines must be filtered");
+        assert_eq!(parsed.lines[0].text, "왜 그럴까");
+        assert_eq!(parsed.lines[1].text, "넌 또 배시시 웃어");
+        assert!(parsed.lines.iter().all(|l| !l.is_duet));
+    }
+
+    #[test]
+    fn test_solo_narrative_dialogue_lines_not_truncated_or_flipped() {
+        let mut lrc = String::from(
+            "[00:05.00]夜色慢慢落下来\n\
+             [00:09.00]妈妈说：别怕黑\n\
+             [00:13.00]爸爸说：往前走\n",
+        );
+        for i in 0..15 {
+            let sec = 17 + i * 3;
+            lrc.push_str(&format!("[00:{sec:02}.00]普通的独唱歌词第{}句\n", i + 1));
+        }
+
+        let parsed = parse_lyric_bundle(&lrc, "", "");
+        assert!(!parsed.has_duet);
+        assert_eq!(parsed.lines.len(), 18);
+        assert_eq!(parsed.lines[1].text, "妈妈说：别怕黑");
+        assert_eq!(parsed.lines[2].text, "爸爸说：往前走");
+        assert!(parsed.lines.iter().all(|l| !l.is_duet));
+    }
+
+    #[test]
+    fn test_one_off_unknown_colon_prefixes_do_not_activate_duet() {
+        let lrc = "\
+[00:05.00]Part A : 第一段独白
+[00:09.00]Part B : 第二段独白
+[00:13.00]第一句普通歌词
+[00:17.00]第二句普通歌词
+[00:21.00]第三句普通歌词
+[00:25.00]第四句普通歌词
+[00:29.00]第五句普通歌词
+[00:33.00]第六句普通歌词
+";
+        let parsed = parse_lyric_bundle(lrc, "", "");
+        assert!(!parsed.has_duet);
+        assert_eq!(parsed.lines[0].text, "Part A : 第一段独白");
+        assert_eq!(parsed.lines[1].text, "Part B : 第二段独白");
+        assert!(parsed.lines.iter().all(|l| !l.is_duet));
+    }
+
+    #[test]
+    fn test_duet_ratio_invariant_and_trailing_untagged_non_sticky() {
+        // 1) 右声部占比达到 >= 80%（主唱行 >= 5）：拒绝误判为对唱且不截断文本
+        let skewed_lrc = "\
+[00:05.00]男：第一句
+[00:09.00]女：第二句
+[00:13.00]无标签行一
+[00:17.00]无标签行二
+[00:21.00]无标签行三
+[00:25.00]无标签行四
+";
+        let skewed = parse_lyric_bundle(skewed_lrc, "", "");
+        assert!(!skewed.has_duet);
+        assert_eq!(skewed.lines[0].text, "男：第一句");
+        assert_eq!(skewed.lines[1].text, "女：第二句");
+        assert!(skewed.lines.iter().all(|l| !l.is_duet));
+
+        // 2) 尾部连续超过 8 行无标签且后续再无标签：不让 current_is_duet = true 无限黏滞传染
+        let mut tail_lrc = String::from(
+            "[00:05.00]周杰伦：第一句\n\
+             [00:08.00]温岚：第二句\n\
+             [00:11.00]周杰伦：第三句\n\
+             [00:14.00]温岚：第四句\n",
+        );
+        for i in 0..10 {
+            let sec = 18 + i * 3;
+            tail_lrc.push_str(&format!("[00:{sec:02}.00]后续无标签正文第{}句\n", i + 1));
+        }
+        let tail_parsed = parse_lyric_bundle(&tail_lrc, "", "");
+        assert!(tail_parsed.has_duet);
+        assert!(!tail_parsed.lines[0].is_duet);
+        assert!(tail_parsed.lines[1].is_duet);
+        assert!(!tail_parsed.lines[2].is_duet);
+        assert!(tail_parsed.lines[3].is_duet);
+        for line in &tail_parsed.lines[4..] {
+            assert!(
+                !line.is_duet,
+                "trailing untagged lines (> 8) must not inherit sticky is_duet=true"
+            );
+        }
+    }
+
+    #[test]
+    fn test_real_alternating_artist_duet_still_detected() {
+        let lrc = "\
+[00:05.00]周杰伦：半夜睡不着觉
+[00:09.00]温岚：把心情哼成歌
+[00:13.00]周杰伦：只好到屋顶找另一个梦境
+[00:17.00]温岚：睡梦中被敲醒
+[00:21.00]周杰伦/温岚：在屋顶唱着你的歌
+";
+        let parsed = parse_lyric_bundle(lrc, "", "");
+        assert!(parsed.has_duet);
+        assert_eq!(parsed.lines.len(), 5);
+        assert_eq!(parsed.lines[0].text, "半夜睡不着觉");
+        assert!(!parsed.lines[0].is_duet);
+        assert_eq!(parsed.lines[1].text, "把心情哼成歌");
+        assert!(parsed.lines[1].is_duet);
+        assert_eq!(parsed.lines[2].text, "只好到屋顶找另一个梦境");
+        assert!(!parsed.lines[2].is_duet);
+        assert_eq!(parsed.lines[3].text, "睡梦中被敲醒");
+        assert!(parsed.lines[3].is_duet);
+        assert_eq!(parsed.lines[4].text, "在屋顶唱着你的歌");
+        assert!(!parsed.lines[4].is_duet);
+    }
+
+    #[test]
+    fn test_ttml_solo_using_only_v2_agent_is_not_duet() {
+        // <head> 按默认模板声明了 v1 和 v2，但 <body> 全部 <p> 只标了 v2
+        let ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+<head><metadata>
+<ttm:agent type="person" xml:id="v1"/>
+<ttm:agent type="other" xml:id="v2"/>
+</metadata></head>
+<body><div>
+<p begin="1.0" end="3.0" ttm:agent="v2"><span begin="1.0" end="3.0">First solo line</span></p>
+<p begin="4.0" end="6.0" ttm:agent="v2"><span begin="4.0" end="6.0">Second solo line</span></p>
+<p begin="7.0" end="9.0" ttm:agent="v2"><span begin="7.0" end="9.0">Third solo line</span></p>
+</div></body></tt>"#;
+
+        let parsed = parse_ttml_content(ttml).expect("valid ttml");
+        assert!(!parsed.has_duet, "solo TTML using only v2 must force has_duet=false");
+        assert_eq!(parsed.lines.len(), 3);
+        assert!(parsed.lines.iter().all(|l| !l.is_duet));
+    }
+
+    #[test]
+    fn test_ttml_duet_unattributed_paragraph_defaults_left_and_two_person_works() {
+        let ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+<head><metadata>
+<ttm:agent type="person" xml:id="v1"/>
+<ttm:agent type="person" xml:id="v2"/>
+</metadata></head>
+<body><div>
+<p begin="1.0" end="3.0" ttm:agent="v1"><span begin="1.0" end="3.0">Singer A</span></p>
+<p begin="4.0" end="6.0" ttm:agent="v2"><span begin="4.0" end="6.0">Singer B</span></p>
+<p begin="7.0" end="9.0"><span begin="7.0" end="9.0">Unattributed line</span></p>
+<p begin="10.0" end="12.0" ttm:agent="v1"><span begin="10.0" end="12.0">Singer A again</span></p>
+</div></body></tt>"#;
+
+        let parsed = parse_ttml_content(ttml).expect("valid ttml");
+        assert!(parsed.has_duet);
+        assert_eq!(parsed.lines.len(), 4);
+        assert!(!parsed.lines[0].is_duet);
+        assert!(parsed.lines[1].is_duet);
+        assert!(!parsed.lines[2].is_duet, "unattributed <p> must default to left alignment");
+        assert!(!parsed.lines[3].is_duet);
+    }
+
+    #[test]
+    fn test_lyric_disk_cache_invalidates_stale_v1_schema() {
+        use rand::Rng;
+
+        let dir = std::env::temp_dir().join(format!(
+            "scaiom_lyric_schema_v1_invalidate_{}",
+            rand::thread_rng().gen::<u64>()
+        ));
+        let stale_v1 = CachedLyricEntry {
+            version: 1,
+            source: LyricCacheSource::Qq,
+            amll_key: None,
+            cached_at_ms: 1000,
+            lyrics: sample_parsed_lyrics("Stale v1 OTT", None),
+        };
+        write_disk_cache_to_dir(&dir, "0032UZe62rZk9K", &stale_v1).expect("write stale v1");
+        assert!(
+            read_disk_cache_from_dir(&dir, "0032UZe62rZk9K").is_none(),
+            "schema v2 reader must reject stale v1 cached entries"
         );
 
         let _ = fs::remove_dir_all(&dir);

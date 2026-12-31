@@ -1,0 +1,27 @@
+services:
+  scaiom-cloud-sync:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: scaiom-cloud-sync
+    restart: unless-stopped
+    # 推荐仅绑定本机回环地址，由 Caddy / Nginx 统一做 HTTPS 反代；
+    # 若在纯内网直连测试，可临时改为 "${PORT:-8787}:8787"
+    ports:
+      - "127.0.0.1:${PORT:-8787}:8787"
+    environment:
+      PORT: "8787"
+      HOST: "0.0.0.0"
+      AUTH_TOKEN: "${AUTH_TOKEN:?请在同目录 .env 文件或环境变量中设置高强度随机 AUTH_TOKEN}"
+      DATA_DIR: "/data"
+      MAX_BODY_MB: "${MAX_BODY_MB:-10}"
+    volumes:
+      - scaiom_sync_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  scaiom_sync_data:

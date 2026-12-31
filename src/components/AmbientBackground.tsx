@@ -10,9 +10,10 @@ export interface AmbientBackgroundProps {
 }
 
 /**
- * Global ambient background powered by the dual-layer WallpaperBackdropLayer
- * (custom user wallpaper + WXRIW/Lyricify-Backgrounds Apple Music iOS WebGL pipeline),
- * synchronized with root CSS accent tokens.
+ * Global persistent ambient background host powered by the dual-layer WallpaperBackdropLayer
+ * (custom user wallpaper + single-instance WXRIW/Lyricify Apple Music iOS WebGL pipeline).
+ * Keeps main workspace in its native light/dark theme mode even while LyricsStage opens/drags,
+ * preventing light-theme flashes when LyricsStage runs its own `surface="stage" forceDark` slot.
  */
 export const AmbientBackground: React.FC<AmbientBackgroundProps> = ({
   enhanced = false,

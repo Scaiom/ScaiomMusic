@@ -18,27 +18,31 @@ interface MaskRange {
  * (e.g. classic, pass, glass, assume, Scunthorpe, title, hello, cocktail, Dickens) are NEVER touched.
  */
 const ENGLISH_PROFANITY_PARTS: readonly string[] = [
-  // fuck family (compounds first)
+  // fuck family (compounds first + elided straight/curly apostrophe variants)
   'm(?:o|u)th(?:er|a)fu+ck(?:ers?|as?|ings?|in|ed)?',
-  '(?:cluster|mind)fu+ck(?:ers?|ings?|ed|s)?',
+  'm(?:o|u)th(?:er|a)f[\'’]ck(?:ers?|as?|ings?|in|ed)?',
+  '(?:cluster|mind)fu+ck(?:ers?|ings?|in|ed|s)?',
   'fu+ck(?:ers?|as?|ings?|in|ed|s|heads?|faces?|boys?|bois?|wits?|tards?|ups?|off)?',
+  'f[\'’]ck(?:ers?|ings?|in|ed|s)?',
   'fuk(?:ers?|ing|in|ed|s)?',
   // shit family
-  '(?:bull|horse|dip|ape|bat|chicken|dog|jack)shi+t(?:ters?|ting|ted|s)?',
+  '(?:bull|horse|dip|ape|bat|chicken|dog|jack)shi+t(?:ters?|ting|tin|ted|s)?',
   'shi+t(?:heads?|holes?|shows?|storms?|loads?|faced|posts?|talk(?:ing)?|ters?|ting|tin|ted|tier|tiest|ty|s|e)?',
+  'sh[\'’]t(?:ting|tin|ty|s)?',
   // bitch family
   'sonofabi+tch',
   'bi+tch(?:ass|boy|made|slap|es|ed|ing|in|ier|iest|y)?',
+  'b[\'’]tch(?:es|ing|in|y)?',
   // ass / arse family (protected by \b against classic, pass, glass, assume, compass, bass, etc.)
   '(?:bad|dumb|jack|smart|fat|kick|head|lard)ass(?:es)?',
   'ass(?:holes?|wipes?|hats?|es)?',
   'arse(?:holes?|s)?',
-  // dick / cock family (protected by \b against Dickens, predict, cocktail, peacock, etc.)
+  // dick / cock family (protected by \b against Dickens, predict, cocktail, peacock; exempts cock-a-doodle / cock-and-bull)
   'dick(?:heads?|bags?|faces?|weeds?|wads?|less|suckers?|s)?',
-  'cock(?:suckers?|sucking|suckin|heads?|block(?:ed|ing)?|s)?',
-  // cunt / pussy / twat (protected by \b against Scunthorpe, country, pussycat, etc.)
+  'cock(?:suckers?|sucking|suckin|heads?|block(?:ed|ing|in)?|s|(?!(?:\\s+|-)+a(?:\\s+|-)+(?:doodle|hoop)\\b|(?:\\s+|-)+and(?:\\s+|-)+bull\\b))',
+  // cunt / pussy / twat (protected by \b against Scunthorpe, country, pussycat; exempts pussy willow / pussy-willow)
   'cu+nt(?:s|y)?',
-  'puss(?:y|ies)',
+  'puss(?:ies|y(?!(?:\\s+|-)+willows?\\b))',
   'twats?',
   // whore / slut / hoe / bastard / skank
   '(?:man|attention)?whor(?:es?|ed|ing|in|ehouse)',
@@ -46,27 +50,32 @@ const ENGLISH_PROFANITY_PARTS: readonly string[] = [
   'hoes?',
   'bastards?',
   'skank(?:s|y)?',
-  // slurs
+  // slurs (exempts innocent idioms "chink in the/my/... armor/armour" and "spic and/&/- span")
   'nigg(?:ers?|as?|az|uhs?)',
   'fag(?:gots?|gy|s)?',
   'retard(?:ed|s)?',
-  'chinks?',
-  'spics?',
+  'chinks?(?!\\s+in\\s+(?:the|my|your|his|her|its|our|their|a|an)\\s+(?:armou?r|wall|curtains?|door|shutters?)\\b|\\s+of\\s+light\\b)',
+  'spics?(?!(?:\\s+|-)*(?:and|&|[\'’]?n[\'’]?)(?:\\s+|-)+span\\b)',
   'kikes?',
   'wetbacks?',
-  // other explicit profanity
+  // high-frequency rap / pop profanity abbreviations (AMLL first+last preserved: WTF -> W*F, STFU -> S**U)
+  'wt+f',
+  'stfu',
+  'gtfo',
+  'mf(?:ers?|ing|in|s)?',
+  // other explicit profanity (exempts Latin academic "cum laude")
   'piss(?:ed|es|ing|in|ers?|off)?',
   'wank(?:ers?|ing|in|s)?',
   'douche(?:bags?|s)?',
   '(?:blow|hand|rim|tit|foot)jobs?',
   '(?:jack|jerk)off',
-  'cum(?:ming|min|shots?|s)?',
-  'jizz(?:ed|ing)?',
+  'cum(?:ming|min|shots?|s|(?!(?:\\s+|-)+laude\\b))',
+  'jizz(?:ed|ing|in)?',
   'dildos?',
   'tit(?:s|ties|ty)',
   'bollocks',
-  'bugger(?:ed|ing|s)?',
-  'goddamn(?:ed|it|mit)?',
+  'bugger(?:ed|ing|in|s)?',
+  'goddam(?:n(?:ed|it)?|mit)',
 ];
 
 const ENGLISH_PROFANITY_REGEX = new RegExp(
@@ -217,13 +226,16 @@ const SORTED_CHINESE_TERMS = [...CHINESE_PROFANITY_TERMS]
 
 /**
  * Context-guarded Chinese profanity rules to prevent false positives such as
- * "听妈妈的话", "听你妈的话", "我操作着方向盘", "傻boy".
+ * "听妈妈的话", "妈的话我记在心里", "你妈的叮嘱", "我操作着方向盘", "傻boy",
+ * while catching ASCII-bounded pinyin profanity abbreviations (TMD / NMSL / MLGB / 你TM).
  */
 const CHINESE_CONTEXT_PATTERNS: readonly string[] = [
-  '(?<![\\u4e00-\\u9fff])你妈的',
-  '(?<![\\u4e00-\\u9fff])妈的',
+  '(?<![\\u4e00-\\u9fff])你妈的(?![话爱手脸眼泪笑怀抱味道饭菜叮嘱唠叨背影白发温柔牵挂思念故事歌心声温暖拥抱模样身影记忆嘱咐])',
+  '(?<![\\u4e00-\\u9fff])妈的(?![话爱手脸眼泪笑怀抱味道饭菜叮嘱唠叨背影白发温柔牵挂思念故事歌心声温暖拥抱模样身影记忆嘱咐])',
   '(?<![\\u4e00-\\u9fff])我操(?![心作劳练场纵控持守办盘行])',
   '(?:傻|牛|装|撕|二)[bB](?![A-Za-z])',
+  '(?<![A-Za-z])(?:[tT][mM][dD]|[nN][mM][sS][lL]|[mM][lL][gG][bB])(?![A-Za-z])',
+  '(?:你|他|她|它|我|去|滚)[tT][mM](?![A-Za-z])',
 ];
 
 const CHINESE_PROFANITY_REGEX = new RegExp(
@@ -269,16 +281,45 @@ function collectMaskRanges(text: string): MaskRange[] {
   return ranges;
 }
 
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
 /**
- * Apply mask ranges to `text`, strictly preserving string length (1:1 code-unit substitution).
+ * Apply mask ranges to `text`, strictly preserving string length (1:1 code-unit substitution)
+ * while guarding UTF-16 surrogate-pair boundaries so non-BMP characters are never split into lone surrogates.
  */
-function applyMaskRanges(text: string, ranges: readonly MaskRange[]): string {
+export function applyMaskRanges(
+  text: string,
+  ranges: readonly MaskRange[]
+): string {
   if (ranges.length === 0) return text;
   const chars = text.split('');
+  const len = chars.length;
   for (let i = 0; i < ranges.length; i++) {
     const { start, end } = ranges[i];
-    const clampedStart = Math.max(0, start);
-    const clampedEnd = Math.min(chars.length, end);
+    let clampedStart = Math.max(0, start);
+    let clampedEnd = Math.min(len, end);
+    if (
+      clampedStart > 0 &&
+      clampedStart < len &&
+      isHighSurrogate(text.charCodeAt(clampedStart - 1)) &&
+      isLowSurrogate(text.charCodeAt(clampedStart))
+    ) {
+      clampedStart += 1;
+    }
+    if (
+      clampedEnd > clampedStart &&
+      clampedEnd < len &&
+      isHighSurrogate(text.charCodeAt(clampedEnd - 1)) &&
+      isLowSurrogate(text.charCodeAt(clampedEnd))
+    ) {
+      clampedEnd -= 1;
+    }
     for (let idx = clampedStart; idx < clampedEnd; idx++) {
       chars[idx] = '*';
     }
